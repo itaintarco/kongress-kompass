@@ -7,15 +7,22 @@
 
   // ---------------------------------------------------------------- Konstanten
   const API_URL = 'https://api.events.ccc.de/congress/2026/schedule.json';
+  // Enthält auch Events ohne offiziellen Raum – die fehlen in schedule.json.
+  const ICAL_URL = 'https://api.events.ccc.de/congress/2026/ical/events/';
+  const EXTRA_KEY = 'fahrplan40c3:extra';
+  const EXTRA_MS = 30 * 60 * 1000;   // iCal höchstens so oft laden (ca. 1 MB)
+  const LOOSE = '*';                 // Kalenderspalte „Ohne festen Raum“
   const OFFICIAL_URL = 'https://fahrplan.events.ccc.de/congress/2026/fahrplan/';
   const REPO_URL = 'https://github.com/itaintarco/kongress-kompass';
   const STORE_KEY = 'fahrplan40c3:v1';
   const CACHE_KEY = 'fahrplan40c3:schedule';
   let resetting = false;   // während „Gerät zurücksetzen“: nichts mehr speichern
   const TZ = 'Europe/Berlin';
+  const WALK_SPARE = 3;         // Minuten Luft beim Raumwechsel, sonst „knapp!“
   const SLICE = 5;              // Minuten pro Rasterzeile im Kalender
   const MIN = 60000;
-  const VIEWS = ['kalender', 'liste', 'mein', 'gruppe', 'vortragende', 'anleitung'];
+  const VENUE = window.VENUE;   // Hallen, Orte, Wege (data/venue.js)
+  const VIEWS = ['kalender', 'liste', 'mein', 'gruppe', 'vortragende', 'karte', 'statistik', 'anleitung'];
 
   // ---------------------------------------------------------------- Helfer
   const $ = (s, r = document) => r.querySelector(s);
@@ -123,6 +130,9 @@
   // ---- Kompakte Kodierung für die URL (#…&p=…) -------------------------
   // Binär: Anzahl, dann pro Talk (nach ID sortiert) der Abstand zur vorigen
   // Talk-ID, Flags, optional komme/gehe (Minuten ab Beginn) und Notiz (UTF-8).
+  // Events ohne festen Raum haben keine Zahlen-ID. Sie folgen in einem zweiten
+  // Abschnitt: Anzahl, dann je 6 Byte vom Anfang der GUID, sonst wie oben.
+  // Ältere App-Versionen lesen nur den ersten Abschnitt und ignorieren den Rest.
   // Alle Zahlen als Varint (1 Byte bis 127). Danach deflate über den im Browser
   // eingebauten CompressionStream, falls das kürzer ist. Ergebnis: Base64url.
   //   p=1…  unkomprimiert   p=2…  deflate
@@ -148,6 +158,9 @@
     const m = /^id(\d+)$/.exec(key);
     return m ? +m[1] : null;
   }
+  // Events ohne Zahlen-ID: Schlüssel „u“ + die ersten 12 Hex-Zeichen der GUID
+  const shortOf = (guid) => String(guid || '').replace(/-/g, '').slice(0, 12).toLowerCase();
+  const looseHex = (key) => (/^u([0-9a-f]{12})$/.exec(key) || [])[1] || null;
   function packSel(sel) {
     const out = [];
     const v = (n) => { n = Math.max(0, Math.floor(n) || 0); while (n > 127) { out.push((n & 127) | 128); n = Math.floor(n / 128); } out.push(n); };
@@ -156,10 +169,7 @@
       .map(([k, s]) => ({ id: selKeyToId(k), s, e: data && data.byCode[k] }))
       .filter((x) => x.id !== null)
       .sort((x, y) => x.id - y.id);
-    v(entries.length);
-    let prev = 0;
-    for (const { id, s, e } of entries) {
-      v(id - prev); prev = id;
+    const body = (s, e) => {
       const a = s.a || 0;
       const l = s.l === null || s.l === undefined ? null : s.l;
       const partial = a > 0 || (l !== null && (!e || l < e.dur));
@@ -168,6 +178,18 @@
       v((partial ? 1 : 0) | (nb ? 2 : 0));
       if (partial) { v(a); v(l === null ? (e ? e.dur : 0) : l); }
       if (nb) { v(nb.length); for (const b of nb) out.push(b); }
+    };
+    v(entries.length);
+    let prev = 0;
+    for (const { id, s, e } of entries) { v(id - prev); prev = id; body(s, e); }
+    const loose = Object.keys(sel).filter((k) => selKeyToId(k) === null && looseHex(k)).sort();
+    if (loose.length) {
+      v(loose.length);
+      for (const k of loose) {
+        const hex = looseHex(k);
+        for (let i = 0; i < 12; i += 2) out.push(parseInt(hex.slice(i, i + 2), 16));
+        body(sel[k], data && data.byCode[k]);
+      }
     }
     return Uint8Array.from(out);
   }
@@ -176,16 +198,29 @@
     const v = () => { let n = 0, m = 1, b; do { if (i >= bytes.length) throw new Error('kurz'); b = bytes[i++]; n += (b & 127) * m; m *= 128; } while (b & 128); return n; };
     const dec = new TextDecoder();
     const sel = {};
-    const count = v();
-    let id = 0;
-    for (let c = 0; c < count; c++) {
-      id += v();
+    const body = () => {
       const f = v();
       let a = 0, l = null, note = '';
       if (f & 1) { a = v(); l = v(); }
       if (f & 2) { const len = v(); note = dec.decode(bytes.subarray(i, i + len)); i += len; }
+      return { a, l, note };
+    };
+    const count = v();
+    let id = 0;
+    for (let c = 0; c < count; c++) {
+      id += v();
       const e = data && data.byId[id];
-      sel[e ? e.code : 'id' + id] = { a, l, note };
+      sel[e ? e.code : 'id' + id] = body();
+    }
+    if (i < bytes.length) {
+      const nLoose = v();
+      for (let c = 0; c < nLoose; c++) {
+        if (i + 6 > bytes.length) throw new Error('kurz');
+        const hex = Array.from(bytes.subarray(i, i + 6), (b) => b.toString(16).padStart(2, '0')).join('');
+        i += 6;
+        const e = data && data.byShort[hex];   // hat inzwischen vielleicht einen Raum
+        sel[e ? e.code : 'u' + hex] = body();
+      }
     }
     return sel;
   }
@@ -332,6 +367,8 @@
     gear: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/>',
     trash: '<path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/>',
     refresh: '<path d="M20 11a8 8 0 00-14.6-4.5L4 8M4 4v4h4M4 13a8 8 0 0014.6 4.5L20 16M20 20v-4h-4"/>',
+    chart: '<path d="M4 20h16M7 16v-5M12 16V5M17 16V9"/>',
+    map: '<path d="M9 4L3 6.5v13L9 17l6 3 6-2.5v-13L15 7zM9 4v13M15 7v13"/>',
     pin: '<path d="M12 21s-7-6.2-7-11.5A7 7 0 0112 2.5a7 7 0 017 7C19 14.8 12 21 12 21z"/><circle cx="12" cy="9.5" r="2.5"/>',
     alert: '<path d="M12 3l9.5 17h-19z"/><path d="M12 10v4.5M12 17.5v.5"/>',
     arrow: '<path d="M5 12h14M13 6l6 6-6 6"/>',
@@ -354,8 +391,54 @@
 
   // ---------------------------------------------------------------- Daten
   let data = null;
+  let lastRaw = null;        // zuletzt benutzte schedule.json
+  let extra = loadExtra();   // Events, die nur im iCal-Export stehen
+  function loadExtra() {
+    try { const x = JSON.parse(localStorage.getItem(EXTRA_KEY)); return Array.isArray(x) ? x : []; } catch (e) { return []; }
+  }
+
+  // iCal-Export lesen: nur die Felder, die wir brauchen
+  function parseIcal(text) {
+    const unesc = (v) => v.replace(/\\([nN,;\\])/g, (_, c) => (c === 'n' || c === 'N' ? '\n' : c)).trim();
+    const time = (v) => { const m = /^(\d{4})(\d\d)(\d\d)T(\d\d)(\d\d)(\d\d)Z$/.exec(v || ''); return m ? Date.UTC(+m[1], m[2] - 1, +m[3], +m[4], +m[5], +m[6]) : NaN; };
+    const out = [];
+    for (const block of text.replace(/\r?\n[ \t]/g, '').split(/^BEGIN:VEVENT\r?$/m).slice(1)) {
+      const f = {};
+      for (const line of block.split(/\r?\n/)) {
+        const m = /^([A-Z-]+)(?:;[^:]*)?:(.*)$/.exec(line);
+        if (m && !(m[1] in f)) f[m[1]] = m[2];
+      }
+      const start = time(f.DTSTART), end = time(f.DTEND);
+      if (!/^[0-9a-f-]{36}$/i.test(f.UID || '') || !Number.isFinite(start)) continue;
+      out.push({
+        guid: f.UID.toLowerCase(), title: unesc(f.SUMMARY || ''), start, end: end > start ? end : start,
+        place: unesc(f.LOCATION || ''), url: /^https:\/\//.test(f.URL || '') ? f.URL : '',
+        track: (f.CATEGORIES || '').split(',').map(unesc).filter((c) => c && c !== 'official')[0] || '',
+        description: unesc(f.DESCRIPTION || '').replace(/^Full details: \S+\s*(Description:\s*)?/, ''),
+      });
+    }
+    return out;
+  }
+  // Lädt die Events nach, die in schedule.json fehlen. true = es hat sich etwas geändert.
+  // Klappt das nicht, bleibt der letzte Stand.
+  async function refreshExtra(raw) {
+    try {
+      const res = await fetch(ICAL_URL, { cache: 'no-cache', signal: AbortSignal.timeout(15000) });
+      if (!res.ok) return false;
+      const all = parseIcal(await res.text());
+      if (!all.length) return false;
+      const known = new Set((raw.schedule.conference.days || []).flatMap((d) => Object.values(d.rooms || {}).flat().map((e) => e.guid)));
+      const next = all.filter((e) => !known.has(e.guid));
+      store.meta.extraAt = Date.now();
+      const changed = JSON.stringify(next) !== JSON.stringify(extra);
+      extra = next;
+      if (changed && !resetting) try { localStorage.setItem(EXTRA_KEY, JSON.stringify(extra)); } catch (e) { /* Speicher voll – egal */ }
+      return changed;
+    } catch (e) { return false; }
+  }
 
   function normalize(raw) {
+    lastRaw = raw;
     const c = raw.schedule.conference;
     const trackColor = {};
     (c.tracks || []).forEach((t) => { trackColor[t.name] = t.color; });
@@ -389,7 +472,7 @@
             guid: e.guid, code: e.code || String(e.id), id: e.id,
             title: e.title || L('Ohne Titel', 'Untitled'), subtitle: e.subtitle || '',
             start, end, dur: Math.round((end - start) / MIN),
-            room: roomName, day: d.index,
+            room: roomName, col: roomName, loose: false, open: false, day: d.index,
             track: e.track || '', color: trackColor[e.track] || '#94a3b8',
             type: e.type || '', language: e.language || '',
             abstract: e.abstract || '', description: e.description || '',
@@ -404,11 +487,31 @@
         }
       }
     }
+    // Events ohne festen Raum: eigene Spalte (col), als Ort der Freitext aus dem Hub
+    const inFeed = new Set(events.map((e) => e.guid));
+    const loose = days.length ? extra.filter((x) => !inFeed.has(x.guid)) : [];
+    if (loose.length) {
+      const r = { name: LOOSE, label: L('Ohne festen Raum', 'No fixed room'), slug: LOOSE, hall: '' };
+      rooms.push(r); roomByName[LOOSE] = r;
+    }
+    for (const x of loose) {
+      const open = !x.place || /^(t\.?\s?b\.?\s?[adc]\.?|\?+|-+)$/i.test(x.place);
+      const day = days.find((d) => x.start < d.end) || days[days.length - 1];
+      events.push({
+        guid: x.guid, code: 'u' + shortOf(x.guid), id: null,
+        title: x.title || L('Ohne Titel', 'Untitled'), subtitle: '',
+        start: x.start, end: x.end, dur: Math.round((x.end - x.start) / MIN),
+        room: open ? L('Ort noch offen', 'Location TBD') : x.place, col: LOOSE, loose: true, open, day: day.index,
+        track: x.track, color: trackColor[x.track] || '#94a3b8',
+        type: '', language: '', abstract: '', description: x.description, persons: [],
+        url: x.url, origin: '', links: [], doNotRecord: false,
+      });
+    }
     const roomIndex = (n) => rooms.findIndex((r) => r.name === n);
-    events.sort((a, b) => a.start - b.start || roomIndex(a.room) - roomIndex(b.room));
+    events.sort((a, b) => a.start - b.start || roomIndex(a.col) - roomIndex(b.col));
     const byGuid = {}, byCode = {};
-    const byId = {};
-    events.forEach((e) => { byGuid[e.guid] = e; byCode[e.code] = e; if (Number.isFinite(e.id)) byId[e.id] = e; });
+    const byId = {}, byShort = {};
+    events.forEach((e) => { byGuid[e.guid] = e; byShort[shortOf(e.guid)] = e; byCode[e.code] = e; if (Number.isFinite(e.id)) byId[e.id] = e; });
 
     const spk = new Map();
     events.forEach((e) => e.persons.forEach((p) => {
@@ -419,14 +522,34 @@
 
     return {
       title: c.title, acronym: c.acronym, version: raw.schedule.version,
-      rooms, roomByName, tracks: c.tracks || [], days, events, byGuid, byCode, byId, speakers,
+      rooms, roomByName, tracks: c.tracks || [], days, events, byGuid, byCode, byId, byShort, speakers,
     };
   }
 
+  // Bekommt oder verliert ein Event seinen Raum, ändert sich sein Schlüssel.
+  // Hier ziehen Auswahl, Zeiten und Notizen auf den neuen Schlüssel um.
+  function remapSel(sel, old) {
+    let changed = false;
+    for (const c of Object.keys(sel)) {
+      if (data.byCode[c]) continue;
+      const id = /^id(\d+)$/.exec(c);
+      const was = old && old.byCode[c];
+      const e = (id && data.byId[id[1]]) || (looseHex(c) && data.byShort[looseHex(c)]) || (was && data.byGuid[was.guid]);
+      if (!e) continue;
+      if (!sel[e.code]) sel[e.code] = sel[c];
+      delete sel[c];
+      changed = true;
+    }
+    return changed;
+  }
   function setData(raw) {
+    const old = data;
     data = normalize(raw);
+    const moved = remapSel(store.sel, old);
+    Object.values(members).forEach((m) => remapSel(m.sel, old));
     if (!data.days.some((d) => d.index === route.day)) route.day = defaultDay();
     withDur();
+    if (moved) save();
     render();
   }
 
@@ -438,9 +561,12 @@
       const json = await res.json();
       if (!json.schedule || !json.schedule.conference) throw new Error('Unbekanntes Format');
       try { if (!resetting) localStorage.setItem(CACHE_KEY, JSON.stringify(json)); } catch (e) { /* Speicher voll – egal */ }
-      store.meta.fetchedAt = Date.now(); save();
-      const changed = !data || data.version !== json.schedule.version;
-      if (changed) {
+      store.meta.fetchedAt = Date.now();
+      const newVersion = !data || data.version !== json.schedule.version;
+      const due = manual || newVersion || Date.now() - (store.meta.extraAt || 0) > EXTRA_MS;
+      const newExtra = due ? await refreshExtra(json) : false;
+      save();
+      if (newVersion || newExtra) {
         const hadData = !!data;
         setData(json);
         if (hadData) toast(L('Fahrplan aktualisiert', 'Schedule updated'));
@@ -524,11 +650,13 @@
     const params = new URLSearchParams(q);
     const view = VIEWS.includes(p) ? p : (store.settings.view || 'kalender');
     const day = parseInt(params.get('day'), 10);
-    route = { view, day: Number.isFinite(day) ? day : (route.day || defaultDay()), e: params.get('e') };
+    route = { view, day: Number.isFinite(day) ? day : (route.day || defaultDay()), e: params.get('e'), o: params.get('o'), von: params.get('von') };
   }
   function hashFor(r) {
     const parts = [];
     if (r.view === 'kalender') parts.push('day=' + r.day);
+    if (r.view === 'karte' && r.o) parts.push('o=' + encodeURIComponent(r.o));
+    if (r.view === 'karte' && r.von) parts.push('von=' + encodeURIComponent(r.von));
     if (r.e) parts.push('e=' + encodeURIComponent(r.e));
     const p = encodeSel(store.sel);
     if (p) parts.push('p=' + p);
@@ -602,13 +730,28 @@
       ${icon(on ? 'check' : 'plus', size === 'lg' ? 'size-5' : 'size-4')}</button>`;
   }
   const trackPill = (e) => e.track
-    ? `<span class="inline-flex items-center gap-1.5 text-xs font-medium" style="color:color-mix(in oklab, ${e.color} 75%, currentColor)"><span class="size-2 rounded-full" style="background:${e.color}"></span>${esc(e.track)}</span>`
+    ? `<span class="inline-flex items-center gap-1.5 text-xs font-medium" style="color:color-mix(in oklab, ${e.color} 75%, currentColor)"><span class="size-2 shrink-0 rounded-full" style="background:${e.color}"></span>${esc(e.track)}</span>`
     : '';
   const speakersLine = (e) => e.persons.map((p) => esc(p.name)).join(', ');
-  function roomLabel(name) {
-    const r = data.roomByName[name];
-    return r && r.hall ? `${esc(name)} <span class="opacity-60">· ${esc(r.hall)}</span>` : esc(name);
+  // Wo ein Raum liegt: aus der Karte, sonst die Beschreibung aus dem Fahrplan
+  const floorName = (n) => n === 0 ? L('EG', 'ground floor') : L(`${n}. OG`, `${n}${['th', 'st', 'nd', 'rd'][n] || 'th'} floor`);
+  const placeName = (p) => Array.isArray(p.name) ? L(...p.name) : p.name;
+  const placeWhere = (p) => [p.hall, floorName(p.floor), p.area && L(`Konferenz ${p.area}`, `Conference ${p.area}`),
+    p.side && (p.side === 'N' ? L('Seitenschiff Nord', 'north side') : L('Seitenschiff Süd', 'south side'))].filter(Boolean).join(', ');
+  function roomWhere(name) {
+    const p = VENUE.find(name);
+    return p ? placeWhere(p) : data.roomByName[name]?.hall || '';
   }
+  function roomLabel(name) {
+    const where = roomWhere(name);
+    return where ? `${esc(name)} <span class="opacity-60">· ${esc(where)}</span>` : esc(name);
+  }
+  // Wie roomLabel, führt aber zur Karte, wenn der Ort dort steht
+  function roomLink(name) {
+    const p = VENUE.find(name);
+    return p ? `<a href="${hashFor({ view: 'karte', o: p.id })}" data-action="to-map" title="${L('Auf der Karte zeigen', 'Show on the map')}" class="underline decoration-slate-400/60 underline-offset-2 hover:decoration-current">${roomLabel(name)}</a>` : roomLabel(name);
+  }
+  const walkText = (min) => L(`ca. ${min} min Weg`, `approx. ${min} min walk`);
 
   // ---------------------------------------------------------------- Seitenleiste / Navigation
   let sideAdvOpen = false;
@@ -675,6 +818,8 @@
           ${navItem('mein', L('Mein Fahrplan', 'My schedule'), 'star', count || '')}
           ${navItem('gruppe', L('Gesamtplan', 'Group plan'), 'users', hasGroup() ? Object.keys(members).length + 1 : '')}
           ${navItem('vortragende', L('Vortragende', 'Speakers'), 'mic')}
+          ${navItem('karte', L('Karte', 'Map'), 'map')}
+          ${navItem('statistik', L('Statistik', 'Statistics'), 'chart')}
           ${navItem('anleitung', L('Anleitung', 'Guide'), 'help')}
         </nav>
         <div class="mt-5 px-3 text-xs font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500">${L('Meine Daten', 'My data')}</div>
@@ -717,7 +862,7 @@
   }
 
   function renderTopbar() {
-    const titles = { kalender: L('Kalender', 'Calendar'), liste: L('Programm', 'Programme'), mein: L('Mein Fahrplan', 'My schedule'), gruppe: L('Gesamtplan', 'Group plan'), vortragende: L('Vortragende', 'Speakers'), anleitung: L('Anleitung', 'Guide') };
+    const titles = { kalender: L('Kalender', 'Calendar'), liste: L('Programm', 'Programme'), mein: L('Mein Fahrplan', 'My schedule'), gruppe: L('Gesamtplan', 'Group plan'), vortragende: L('Vortragende', 'Speakers'), karte: L('Karte', 'Map'), statistik: L('Statistik', 'Statistics'), anleitung: L('Anleitung', 'Guide') };
     $('#topbar').innerHTML = `
       <button type="button" data-action="open-menu" class="rounded-lg p-2 text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-ink-800" aria-label="${L('Menü', 'Menu')}">${icon('menu')}</button>
       <div class="min-w-0 flex-1">
@@ -780,25 +925,41 @@
   }
 
   // ---------------------------------------------------------------- Kalender
+  let calRoomsOpen = false;   // Raum-Knöpfe über dem Kalender aufgeklappt
   function renderCalendar(opts) {
     const day = data.days.find((d) => d.index === route.day) || data.days[0];
     route.day = day.index;
     const dayEvents = data.events.filter((e) => e.day === day.index);
-    const usedRooms = data.rooms.filter((r) => dayEvents.some((e) => e.room === r.name));
+    const usedRooms = data.rooms.filter((r) => dayEvents.some((e) => e.col === r.name));
     const hidden = store.settings.hiddenRooms || [];
     let rooms = usedRooms.filter((r) => !hidden.includes(r.name));
     if (!rooms.length) rooms = usedRooms;
+    const nHidden = usedRooms.length - rooms.length;
     const roomCol = {};
     rooms.forEach((r, i) => { roomCol[r.name] = i + 2; });
-    const visible = dayEvents.filter((e) => roomCol[e.room]);
+    const visible = dayEvents.filter((e) => roomCol[e.col]);
     const conflicts = conflictMap();
     const onlyMine = store.settings.onlyMine;
 
     const half = 30 * MIN;
+    // Mehrtägige Events ohne Raum am Tagesende abschneiden
+    const endOf = (e) => (e.loose ? Math.min(e.end, Math.max(day.end, e.start + half)) : e.end);
     const t0 = Math.floor(Math.min(...visible.map((e) => e.start)) / half) * half;
-    const t1 = Math.ceil(Math.max(...visible.map((e) => e.end)) / half) * half;
+    const t1 = Math.ceil(Math.max(...visible.map(endOf)) / half) * half;
     const slices = Math.max(1, Math.round((t1 - t0) / (SLICE * MIN)));
     const rowOf = (ms) => 2 + Math.round((ms - t0) / (SLICE * MIN));
+
+    const rowEnd = (e) => Math.max(rowOf(endOf(e)), rowOf(e.start) + 1);
+    // „Ohne festen Raum“: Gleichzeitiges nebeneinander, dafür so viele Spuren wie nötig
+    const lane = {}, laneEnd = [];
+    visible.filter((e) => e.loose).forEach((e) => {   // schon nach Beginn sortiert
+      let i = laneEnd.findIndex((r) => r <= rowOf(e.start));
+      if (i < 0) i = laneEnd.length;
+      laneEnd[i] = rowEnd(e);
+      lane[e.guid] = i;
+    });
+    const nLanes = Math.max(1, laneEnd.length);
+    const nCols = rooms.length + (roomCol[LOOSE] ? nLanes - 1 : 0);
 
     const dayTabs = data.days.map((d) => {
       const on = d.index === day.index;
@@ -811,15 +972,15 @@
       const off = hidden.includes(r.name);
       return `<button type="button" data-action="room" data-room="${esc(r.name)}" class="shrink-0 rounded-full border px-2.5 py-1 text-xs font-medium transition-colors ${off
         ? 'border-dashed border-slate-300 text-slate-400 dark:border-ink-700 dark:text-slate-500'
-        : 'border-slate-300 bg-slate-100 text-slate-700 dark:border-ink-700 dark:bg-ink-850 dark:text-slate-200'}">${esc(r.name)}</button>`;
+        : 'border-slate-300 bg-slate-100 text-slate-700 dark:border-ink-700 dark:bg-ink-850 dark:text-slate-200'}">${esc(r.label || r.name)}</button>`;
     }).join('');
 
     const cells = [];
     // Kopfzeile mit Räumen
     cells.push(`<div class="sticky top-0 left-0 z-40 border-b border-slate-200 bg-white dark:border-ink-800 dark:bg-ink-950" style="grid-row:1;grid-column:1"></div>`);
     rooms.forEach((r) => {
-      cells.push(`<div class="sticky top-0 z-30 flex flex-col items-center justify-center border-b border-slate-200 bg-white/95 px-1 text-center backdrop-blur dark:border-ink-800 dark:bg-ink-950/95" style="grid-row:1;grid-column:${roomCol[r.name]}">
-        <span class="w-full truncate text-sm font-semibold">${esc(r.name)}</span>
+      cells.push(`<div class="sticky top-0 z-30 flex flex-col items-center justify-center border-b border-slate-200 bg-white/95 px-1 text-center backdrop-blur dark:border-ink-800 dark:bg-ink-950/95" style="grid-row:1;grid-column:${roomCol[r.name]}${r.name === LOOSE ? ` / span ${nLanes}` : ''}">
+        <span class="w-full truncate text-sm font-semibold">${esc(r.label || r.name)}</span>
         ${r.hall ? `<span class="w-full truncate text-[11px] text-slate-500 dark:text-slate-400">${esc(r.hall)}</span>` : ''}</div>`);
     });
     // Zeitleiste und Linien
@@ -837,22 +998,21 @@
       const fade = onlyMine && !sel;
       cells.push(`
       <div role="button" tabindex="0" data-open="${esc(e.guid)}"
-        class="group relative z-10 m-px flex min-w-0 overflow-hidden rounded-md border text-left shadow-xs transition-[box-shadow,opacity] hover:z-20 hover:shadow-md cursor-pointer
+        class="group @container relative z-10 m-px flex min-w-0 overflow-hidden rounded-md border text-left shadow-xs transition-[box-shadow,opacity] hover:z-20 hover:shadow-md cursor-pointer
           ${sel ? 'border-orange-500 ring-1 ring-orange-500 bg-orange-50 dark:bg-orange-500/10' : 'border-slate-200 bg-white dark:border-ink-800 dark:bg-ink-900'}
           ${fade ? 'opacity-30 hover:opacity-100' : ''}"
-        style="grid-row:${rowOf(e.start)} / ${Math.max(rowOf(e.end), rowOf(e.start) + 1)};grid-column:${roomCol[e.room]}">
-        <div class="hidden w-[4.25rem] shrink-0 flex-col gap-0.5 px-2 py-2 text-sm leading-tight tabular-nums text-slate-900 xl:flex" style="background:${e.color}">
+        style="grid-row:${rowOf(e.start)} / ${rowEnd(e)};grid-column:${roomCol[e.col] + (lane[e.guid] || 0)}">
+        <div class="hidden w-[4.25rem] shrink-0 flex-col gap-0.5 px-2 py-2 text-sm leading-tight tabular-nums text-slate-900 @[17rem]:flex" style="background:${e.color}">
           <span class="font-semibold">${hm(e.start)}</span><span class="opacity-80">${durLabel(e.dur)}</span>
         </div>
-        <div class="w-1 shrink-0 xl:hidden" style="background:${e.color}"></div>
-        <div class="flex min-w-0 flex-1 flex-col gap-0.5 px-2 py-1.5 xl:px-2.5 xl:py-2">
-          <div class="flex items-start gap-1.5">
-            <div class="min-w-0 flex-1">
-              <div class="text-[11px] font-semibold tabular-nums text-slate-500 xl:hidden dark:text-slate-400">${hm(e.start)} · ${durLabel(e.dur)}</div>
-              <h3 class="text-[13px] leading-snug font-semibold break-words text-pretty xl:text-sm">${esc(e.title)}</h3>
-            </div>
-            ${toggleButton(e)}
+        <div class="w-1 shrink-0 @[17rem]:hidden" style="background:${e.color}"></div>
+        <div class="flex min-w-0 flex-1 flex-col gap-0.5 px-2 py-1.5 @[17rem]:px-2.5 @[17rem]:py-2">
+          <div>
+            <div class="float-right ml-1.5">${toggleButton(e)}</div>
+            <div class="text-[11px] font-semibold tabular-nums text-slate-500 @[17rem]:hidden dark:text-slate-400">${hm(e.start)} · ${durLabel(e.dur)}</div>
+            <h3 class="cal-title text-[13px] leading-snug font-semibold break-words @[17rem]:text-sm"${/^(de|en)$/.test(e.language) ? ` lang="${e.language}"` : ''}>${esc(e.title)}</h3>
           </div>
+          ${e.loose ? `<p class="line-clamp-2 text-xs leading-snug text-slate-600 dark:text-slate-400">${icon('pin', 'size-3 inline')} ${esc(e.room)}</p>` : ''}
           ${e.persons.length ? `<p class="line-clamp-2 text-xs leading-snug text-slate-600 dark:text-slate-400">${speakersLine(e)}</p>` : ''}
           <div class="mt-auto flex flex-wrap items-center gap-x-2 gap-y-0.5 pt-0.5">
             ${trackPill(e)}
@@ -873,7 +1033,7 @@
     const mineToday = myEvents().filter((e) => e.day === day.index).length;
     const nowCard = renderNowCard(true);
     $('#view').innerHTML = `
-      <div class="cal-wrap" style="width:max(100%, calc(3.25rem + ${rooms.length} * 9.5rem))">
+      <div class="cal-wrap" style="width:max(100%, calc(3.25rem + ${nCols} * var(--cal-col)))">
       <div class="cal-head z-40 border-b border-slate-200 bg-white px-3 pt-3 pb-3 sm:px-5 sm:pt-5 dark:border-ink-800 dark:bg-ink-950" style="width:${$('#main').clientWidth}px">
         <div class="flex flex-wrap items-end gap-x-3 gap-y-1">
           <h1 class="text-xl font-bold sm:text-2xl">${esc(day.label)}</h1>
@@ -885,11 +1045,16 @@
           <label class="inline-flex cursor-pointer items-center gap-2 rounded-full border border-slate-200 px-3 py-1 text-xs font-medium dark:border-ink-700">
             <input type="checkbox" data-action="only-mine" ${onlyMine ? 'checked' : ''} class="size-3.5 accent-orange-500"> ${L('Nur meine hervorheben', 'Highlight mine only')}
           </label>
-          <span class="mx-1 hidden h-4 w-px bg-slate-200 sm:block dark:bg-ink-700"></span>
-          <div class="flex w-full flex-wrap items-center gap-1.5"><span class="mr-0.5 text-xs text-slate-500 dark:text-slate-400">${L('Räume', 'Rooms')}:</span>${roomChips}</div>
+          <button type="button" data-action="cal-rooms" aria-expanded="${calRoomsOpen}" aria-controls="cal-rooms" class="inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium ${nHidden
+            ? 'border-orange-500 text-orange-600 dark:text-orange-400' : 'border-slate-200 dark:border-ink-700'}">
+            ${icon('filter', 'size-3.5')}${L('Räume', 'Rooms')} · ${nHidden ? L(`${rooms.length} von ${usedRooms.length}`, `${rooms.length} of ${usedRooms.length}`) : usedRooms.length}
+            <span class="transition-transform ${calRoomsOpen ? 'rotate-180' : ''}">${icon('chevron', 'size-3.5')}</span>
+          </button>
+          ${nHidden ? `<button type="button" data-action="cal-rooms-all" class="text-xs font-medium text-orange-600 underline underline-offset-2 dark:text-orange-400">${L('Alle zeigen', 'Show all')}</button>` : ''}
+          <div id="cal-rooms" class="${calRoomsOpen ? 'flex' : 'hidden'} w-full flex-wrap items-center gap-1.5">${roomChips}</div>
         </div>
       </div>
-      <div class="cal-grid pb-24 lg:pb-8" style="grid-template-columns:3.25rem repeat(${rooms.length}, minmax(9.5rem, 1fr));grid-template-rows:3rem repeat(${slices}, minmax(0.45rem, auto));min-width:calc(3.25rem + ${rooms.length} * 9.5rem)">
+      <div class="cal-grid pb-24 lg:pb-8" style="grid-template-columns:3.25rem repeat(${nCols}, minmax(var(--cal-col), 1fr));grid-template-rows:3rem repeat(${slices}, minmax(0.45rem, auto));min-width:calc(3.25rem + ${nCols} * var(--cal-col))">
         ${cells.join('')}
       </div>
       </div>`;
@@ -903,6 +1068,49 @@
       });
     }
   }
+
+  // Kalender mit gedrückter Maustaste verschieben (für Mäuse ohne seitliches
+  // Scrollrad). Touch und Stift scrollen von selbst. Gezogen wird nur
+  // zwischen den Talks: Auf den Talks selbst lässt sich Text markieren.
+  (() => {
+    const main = $('#main');
+    const DRAG_PX = 5;
+    let pan = null;
+    const end = () => {
+      if (pan && pan.on) document.body.classList.remove('cal-pan');
+      pan = null;
+    };
+    main.addEventListener('pointerdown', (ev) => {
+      if (ev.pointerType !== 'mouse' || ev.button !== 0 || !ev.target.closest('.cal-grid') || ev.target.closest('[data-open]')) return;
+      pan = { x: ev.clientX, y: ev.clientY, left: main.scrollLeft, top: main.scrollTop, on: false };
+    });
+    window.addEventListener('pointermove', (ev) => {
+      if (!pan) return;
+      if (!(ev.buttons & 1)) { end(); return; }   // außerhalb des Fensters losgelassen
+      const dx = ev.clientX - pan.x, dy = ev.clientY - pan.y;
+      if (!pan.on) {
+        if (Math.hypot(dx, dy) < DRAG_PX) return;
+        pan.on = true;
+        document.body.classList.add('cal-pan');
+      }
+      main.scrollLeft = pan.left - dx;
+      main.scrollTop = pan.top - dy;
+    });
+    window.addEventListener('pointerup', end);
+    window.addEventListener('pointercancel', end);
+    window.addEventListener('blur', end);
+  })();
+
+  // Text auf einem Talk mit der Maus markiert? Dann soll das Loslassen ihn nicht öffnen.
+  (() => {
+    let down = null;
+    window.addEventListener('pointerdown', (ev) => { down = ev.pointerType === 'mouse' ? { x: ev.clientX, y: ev.clientY } : null; }, true);
+    window.addEventListener('click', (ev) => {
+      const moved = down && Math.hypot(ev.clientX - down.x, ev.clientY - down.y) >= 5;
+      down = null;
+      if (moved && ev.target.closest('#view') && String(getSelection()).trim()) { ev.preventDefault(); ev.stopPropagation(); }
+    }, true);
+  })();
 
   // ---------------------------------------------------------------- Liste
   const listState = { q: '', day: '', track: '', room: '', lang: '', mine: false, open: false };
@@ -943,7 +1151,7 @@
         </div>
         <div class="${listState.open ? 'grid' : 'hidden'} mt-3 grid-cols-2 gap-2 sm:mt-2 sm:grid sm:grid-cols-3">
           <div class="col-span-2 sm:col-span-1">${sel('track', 'Track', L('Alle Tracks', 'All tracks'), data.tracks.map((t) => [t.name, t.name]))}</div>
-          ${sel('room', L('Raum', 'Room'), L('Alle Räume', 'All rooms'), data.rooms.filter((r) => data.events.some((e) => e.room === r.name)).map((r) => [r.name, r.name]))}
+          ${sel('room', L('Raum', 'Room'), L('Alle Räume', 'All rooms'), data.rooms.filter((r) => data.events.some((e) => e.col === r.name)).map((r) => [r.name, r.label || r.name]))}
           ${sel('lang', L('Sprache', 'Language'), L('Alle', 'All'), langs.map((l) => [l, l.toUpperCase()]))}
         </div>
         ${anyFilter ? `<button type="button" data-action="list-reset" class="mt-2 text-xs font-medium text-orange-600 underline underline-offset-2 dark:text-orange-400">${L('Alle Filter zurücksetzen', 'Reset all filters')}</button>` : ''}
@@ -957,7 +1165,7 @@
     const res = data.events.filter((e) => {
       if (listState.day && String(e.day) !== listState.day) return false;
       if (listState.track && e.track !== listState.track) return false;
-      if (listState.room && e.room !== listState.room) return false;
+      if (listState.room && e.col !== listState.room) return false;
       if (listState.lang && !e.language.split(',').map((s) => s.trim()).includes(listState.lang)) return false;
       if (listState.mine && !isSel(e.guid)) return false;
       if (terms.length) {
@@ -1141,16 +1349,23 @@
           const prev = items[i - 1];
           const pw = win(prev);
           const gap = Math.round((w.from - pw.to) / MIN);
-          const roomChange = prev.room !== e.room;
-          const hall = data.roomByName[e.room]?.hall ? ` (${esc(data.roomByName[e.room].hall)})` : '';
+          const open = prev.open || e.open;   // Ort unbekannt → keine Aussage über den Weg
+          const roomChange = open || prev.room !== e.room;
+          const where = roomWhere(e.room);
+          const hall = where ? ` (${esc(where)})` : '';
+          const pA = open ? null : VENUE.find(prev.room), pB = open ? null : VENUE.find(e.room);
+          const way = roomChange ? VENUE.route(pA, pB) : null;   // null: Lage unbekannt
+          const wayLink = way && way.min ? ` · <a href="${hashFor({ view: 'karte', o: pB.id, von: pA.id })}" class="underline underline-offset-2">${walkText(way.min)}</a>` : '';
+          const move = open ? L('Ort noch offen', 'Location TBD') : `${L('Raumwechsel', 'Room change')} ${esc(prev.room)} → <strong>${esc(e.room)}</strong>${hall}${wayLink}`;
           if (gap < 0) {
-            const where = roomChange ? `${L('Raumwechsel', 'Room change')} ${esc(prev.room)} → <strong>${esc(e.room)}</strong>${hall}` : `${L('im selben Raum', 'same room')} <strong>${esc(e.room)}</strong>`;
-            rows.push(gapRow('alert', L(`Überschneidung: ${-gap} min – entscheiden oder um <strong>${hm(w.from)}</strong> früher gehen · ${where}`, `Overlap: ${-gap} min – decide, or leave early at <strong>${hm(w.from)}</strong> · ${where}`), 'text-red-600 dark:text-red-400'));
+            const change = roomChange ? move : `${L('im selben Raum', 'same room')} <strong>${esc(e.room)}</strong>`;
+            rows.push(gapRow('alert', L(`Überschneidung: ${-gap} min – entscheiden oder um <strong>${hm(w.from)}</strong> früher gehen · ${change}`, `Overlap: ${-gap} min – decide, or leave early at <strong>${hm(w.from)}</strong> · ${change}`), 'text-red-600 dark:text-red-400'));
           } else if (gap > 0 || roomChange) {
             const txt = [];
             if (gap > 0) txt.push(gap >= 60 ? L(`${durLabel(gap)} frei`, `${durLabel(gap)} free`) : L(`${gap} min Pause`, `${gap} min break`));
-            if (roomChange) txt.push(`${L('Raumwechsel', 'Room change')} ${esc(prev.room)} → <strong>${esc(e.room)}</strong>${hall}`);
-            const tight = roomChange && gap < 10;
+            if (roomChange) txt.push(move);
+            // Lage bekannt: Weg plus etwas Luft. Sonst pauschal unter 10 Minuten.
+            const tight = roomChange && !open && gap < (way ? way.min + WALK_SPARE : 10);
             rows.push(gapRow(gap >= 45 ? 'coffee' : 'arrow', txt.join(' · ') + (tight ? L(' – knapp!', ' – tight!') : ''), tight ? 'text-amber-600 dark:text-amber-400' : 'text-slate-500 dark:text-slate-400'));
           } else {
             rows.push(gapRow('arrow', L('Direkt im selben Raum weiter', 'Straight on in the same room'), 'text-slate-500 dark:text-slate-400'));
@@ -1231,7 +1446,8 @@
           ${stat(list.length, 'Talks')}
           ${stat(durLabel(Math.round(totalMin)), L('im Saal', 'in the hall'))}
           ${stat(nConf, nConf === 1 ? L('Überschneidung', 'overlap') : L('Überschneidungen', 'overlaps'), nConf ? 'text-red-600 dark:text-red-400' : '')}
-        </div>` : ''}
+        </div>
+        <a href="${hashFor({ view: 'statistik' })}" class="no-print mt-2 inline-flex items-center gap-1.5 text-sm font-medium text-orange-600 underline underline-offset-2 dark:text-orange-400">${icon('chart', 'size-4')}${L('Mehr Statistik', 'More statistics')}</a>` : ''}
         ${list.length ? `<div class="mt-3">${renderNowCard(false)}</div>` : ''}
         ${appWelcome()}
         ${renderGroupCard(true)}
@@ -1261,7 +1477,7 @@
           <div class="min-w-0 flex-1">
             <div class="flex flex-wrap items-center gap-x-2 gap-y-0.5">
               ${state === 'now' ? `<span class="rounded bg-red-500 px-1.5 text-[11px] font-bold text-white">${L('JETZT', 'NOW')}</span>` : ''}
-              <span class="inline-flex items-center gap-1 text-sm font-semibold text-slate-700 dark:text-slate-200">${icon('pin', 'size-3.5')}${roomLabel(e.room)}</span>
+              <span class="inline-flex items-center gap-1 text-sm font-semibold text-slate-700 dark:text-slate-200">${icon('pin', 'size-3.5')}${roomLink(e.room)}</span>
             </div>
             <h3 class="mt-0.5 font-semibold leading-snug text-pretty">${esc(e.title)}</h3>
             ${e.persons.length ? `<p class="text-sm text-slate-600 dark:text-slate-400">${speakersLine(e)}</p>` : ''}
@@ -1278,6 +1494,368 @@
           ${toggleButton(e)}
         </div>
       </li>`;
+  }
+
+  // ---------------------------------------------------------------- Karte
+  // Gezeichnet aus data/venue.js. route.o = gewählter Ort, route.von = Start eines Wegs.
+  const MAP_KINDS = {
+    stage: { label: L('Vortragssäle', 'Lecture halls'), fill: 'fill-orange-600', bg: 'bg-orange-600', area: 'fill-orange-500/45 stroke-orange-600' },
+    sos: { label: 'Self-organized Sessions', fill: 'fill-violet-700', bg: 'bg-violet-700', area: 'fill-violet-500/45 stroke-violet-700' },
+    assembly: { label: L('Assembly-Flächen', 'Assembly areas'), fill: 'fill-green-700', bg: 'bg-green-700', area: 'fill-green-500/45 stroke-green-700' },
+    entrance: { label: L('Eingänge', 'Entrances'), fill: 'fill-blue-700', bg: 'bg-blue-700', area: 'fill-blue-500/55 stroke-blue-700' },
+  };
+  const MAP_BOX = { x: 405, y: -5, w: 860, h: 1030 };
+  const MAP_ZOOM = 5;
+  let mapBox = Object.assign({}, MAP_BOX);   // sichtbarer Ausschnitt, bleibt beim Neuzeichnen
+  let mapBusy = false;                       // gerade am Verschieben oder Zoomen
+
+  function setMapBox(b) {
+    const w = clamp(b.w, MAP_BOX.w / MAP_ZOOM, MAP_BOX.w), h = w * MAP_BOX.h / MAP_BOX.w;
+    mapBox = {
+      w, h,
+      x: clamp(b.x, MAP_BOX.x, MAP_BOX.x + MAP_BOX.w - w),
+      y: clamp(b.y, MAP_BOX.y, MAP_BOX.y + MAP_BOX.h - h),
+    };
+    const svg = $('#venue-map');
+    if (!svg) return;
+    svg.setAttribute('viewBox', `${mapBox.x} ${mapBox.y} ${mapBox.w} ${mapBox.h}`);
+    // Ganz herausgezoomt scrollt ein Finger die Seite, sonst verschiebt er die Karte
+    svg.style.touchAction = w < MAP_BOX.w ? 'none' : 'pan-y';
+  }
+  // Um einen Punkt der Karte zoomen, der dabei an seiner Stelle bleibt
+  function zoomMap(factor, cx = mapBox.x + mapBox.w / 2, cy = mapBox.y + mapBox.h / 2) {
+    const w = clamp(mapBox.w / factor, MAP_BOX.w / MAP_ZOOM, MAP_BOX.w);
+    const k = w / mapBox.w;
+    setMapBox({ w, x: cx - (cx - mapBox.x) * k, y: cy - (cy - mapBox.y) * k });
+  }
+
+  function mapSvg(sel, from, way) {
+    const place = (p) => {
+      if (!p.at) return '';
+      const k = MAP_KINDS[p.kind], on = p === sel || p === from;
+      const [bx, by] = p.badge || [p.x, p.y];
+      const wide = p.sign.length > 2, r = p.kind === 'stage' ? 17 : 13;
+      const w = wide ? 19 : r;
+      return `<g role="button" tabindex="0" data-action="map-place" data-place="${p.id}" aria-label="${esc(placeName(p))}, ${esc(placeWhere(p))}" aria-pressed="${on}" class="group/p cursor-pointer outline-none">
+        <title>${esc(placeName(p))}</title>
+        ${p.shape ? `<polygon points="${p.shape}" stroke-width="${on ? 4 : 2}" stroke-linejoin="round" class="${k.area}"/>` : ''}
+        ${p.badge ? `<path d="M${p.x} ${p.y}L${bx} ${by}" stroke-width="2" class="${k.area}"/><circle cx="${p.x}" cy="${p.y}" r="4" stroke-width="2" class="fill-white ${k.area.split(' ')[1]}"/>` : ''}
+        ${on ? `<rect x="${bx - w - 7}" y="${by - r - 7}" width="${2 * w + 14}" height="${2 * r + 14}" rx="${r + 7}" stroke-width="4" class="fill-none stroke-slate-900 dark:stroke-white"/>` : ''}
+        <rect x="${bx - w}" y="${by - r}" width="${2 * w}" height="${2 * r}" rx="${p.kind === 'sos' ? 5 : r}" stroke-width="2.5" ${p.approx ? 'stroke-dasharray="4 3"' : ''} class="${k.fill} stroke-white group-focus-visible/p:stroke-slate-900 dark:group-focus-visible/p:stroke-yellow-300"/>
+        <text x="${bx}" y="${by}" dy=".36em" text-anchor="middle" font-size="${p.kind === 'stage' ? 19 : wide ? 13 : 15}" font-weight="700" class="fill-white">${p.sign}</text>
+      </g>`;
+    };
+    const order = ['entrance', 'stage', 'assembly', 'sos'].flatMap((k) => VENUE.places.filter((p) => p.kind === k));
+    const sorted = [...order.filter((p) => p !== sel && p !== from), ...order.filter((p) => p === sel || p === from)];
+    const note = (x, y, text, anchor = 'start') => `<text x="${x}" y="${y}" text-anchor="${anchor}" font-size="17" font-weight="600" class="fill-slate-600 dark:fill-slate-300">${text}</text>`;
+    return `<svg id="venue-map" viewBox="${mapBox.x} ${mapBox.y} ${mapBox.w} ${mapBox.h}" role="group" aria-label="${L('Karte des Geländes', 'Venue map')}" class="block w-full select-none" style="aspect-ratio:${MAP_BOX.w}/${MAP_BOX.h}">
+      <g class="fill-slate-200 dark:fill-ink-800">${VENUE.links.map((p) => `<polygon points="${p}"/>`).join('')}</g>
+      <polygon points="428,440 670,490 656,552 415,494" class="fill-slate-200 dark:fill-ink-800"/>
+      ${note(543, 502, L('P · Parkhaus Mitte', 'P · Car park'), 'middle')}
+      ${VENUE.halls.map((h) => `
+        <g class="${h.muted ? 'opacity-50' : ''}">
+          <polygon points="${h.pts}" transform="translate(0 11)" class="fill-slate-400 dark:fill-ink-950"/>
+          <polygon points="${h.pts}" stroke-width="1.5" stroke-linejoin="round" class="fill-slate-300 stroke-slate-400 dark:fill-ink-700 dark:stroke-slate-600"/>
+        </g>`).join('')}
+      <g transform="translate(858 150)" class="stroke-slate-400 dark:stroke-slate-500" fill="none" stroke-width="4" stroke-linecap="round"><path d="M0 28V-48"/><path d="M-13-12H13M-9-20H9" stroke-width="7"/></g>
+      ${note(880, 156, L('Fernsehturm', 'TV tower'))}
+      <g transform="translate(1195 70)"><path d="M0-42L10 0L0 42L-10 0Z" class="fill-slate-300 dark:fill-ink-700"/><path d="M0-42L10 0H-10Z" class="fill-orange-500"/><text y="-48" text-anchor="middle" font-size="17" font-weight="700" class="fill-slate-600 dark:fill-slate-300">N</text></g>
+      ${note(1240, 200, `${L('Bahnhof Dammtor', 'Dammtor station')} · CCH ↗`, 'end')}
+      ${note(804, 242, placeName(VENUE.byId['eingang-mitte']))}
+      ${note(1255, 855, placeName(VENUE.byId['eingang-ost']), 'end')}
+      <g class="pointer-events-none">
+        ${way && way.points.length ? `<polyline points="${way.points.join(' ')}" fill="none" stroke-width="9" stroke-linejoin="round" stroke-linecap="round" class="stroke-white dark:stroke-ink-950"/>
+        <polyline points="${way.points.join(' ')}" fill="none" stroke-width="5" stroke-dasharray="1 10" stroke-linejoin="round" stroke-linecap="round" class="stroke-slate-900 dark:stroke-white"/>` : ''}
+      </g>
+      ${sorted.map(place).join('')}
+      <g class="pointer-events-none">
+        ${VENUE.halls.filter((h) => h.label).map((h) => `<text x="${h.label[0]}" y="${h.label[1]}" dy=".36em" text-anchor="middle" font-size="21" font-weight="800" stroke-width="4" paint-order="stroke" class="fill-slate-700 stroke-white/70 dark:fill-slate-100 dark:stroke-ink-950/70">${h.id}</text>`).join('')}
+      </g>
+    </svg>`;
+  }
+
+  function mapPanel(sel, from, way) {
+    const swatch = (p) => `<span class="inline-grid h-6 min-w-6 shrink-0 place-items-center px-1 text-xs font-bold text-white ${MAP_KINDS[p.kind].bg} ${p.kind === 'sos' ? 'rounded' : 'rounded-full'}">${p.sign || '–'}</span>`;
+    const card = 'rounded-xl border border-slate-200 bg-white p-4 dark:border-ink-800 dark:bg-ink-900';
+    const muted = 'text-sm text-slate-600 dark:text-slate-400';
+    let detail = '';
+    if (from && !sel) {
+      detail = `<div class="${card} flex items-center gap-3" role="status">
+        <div class="min-w-0 flex-1"><div class="font-semibold">${L(`Weg ab ${esc(placeName(from))}`, `Route from ${esc(placeName(from))}`)}</div>
+        <p class="${muted}">${L('Tippe jetzt das Ziel an.', 'Now tap the destination.')}</p></div>
+        <button type="button" data-action="map-clear" class="${btnSoft}">${L('Abbrechen', 'Cancel')}</button></div>`;
+    } else if (sel) {
+      const t = now();
+      const here = data.events.filter((e) => !e.open && e.end > t && VENUE.find(e.room) === sel);
+      const today = here.slice(0, 5);
+      detail = `<div class="${card}">
+        <div class="flex items-start gap-3">
+          ${swatch(sel)}
+          <div class="min-w-0 flex-1">
+            <h2 class="text-lg leading-tight font-bold">${esc(placeName(sel))}</h2>
+            <p class="${muted}">${esc([placeWhere(sel), sel.seats ? L(`${sel.seats} Plätze`, `${sel.seats} seats`) : ''].filter(Boolean).join(' · '))}</p>
+            ${sel.info ? `<p class="mt-1 text-sm">${esc(L(...sel.info))}</p>` : ''}
+            ${sel.at ? (sel.approx ? `<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">${L('Lage in der Halle nur ungefähr.', 'Position within the hall is approximate.')}</p>` : '')
+              : `<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">${L('Die genaue Lage ist nicht bekannt.', 'The exact position is not known.')}</p>`}
+          </div>
+          <button type="button" data-action="map-clear" class="-mt-1 -mr-2 rounded-lg p-2 text-slate-500 hover:bg-slate-100 dark:hover:bg-ink-800" aria-label="${L('Auswahl aufheben', 'Clear selection')}">${icon('x', 'size-4')}</button>
+        </div>
+        ${way ? `<p class="mt-3 flex items-center gap-2 rounded-lg bg-slate-100 px-3 py-2 text-sm dark:bg-ink-850">${icon('arrow', 'size-4')}<span>${L('Ab', 'From')} <strong>${esc(placeName(from))}</strong>: ${walkText(way.min)}</span></p>` : ''}
+        ${sel.at ? `<button type="button" data-action="map-from" class="${btnSoft} mt-3">${icon('arrow', 'size-4')}${L('Weg von hier', 'Route from here')}</button>` : ''}
+        ${today.length ? `<div class="mt-4 space-y-1">${today.map((e) => `
+          <button type="button" data-open="${esc(e.guid)}" class="-mx-2 flex w-[calc(100%+1rem)] items-stretch gap-2 rounded-lg px-2 py-1.5 text-left text-sm hover:bg-slate-100 dark:hover:bg-ink-850">
+            <span class="w-1 shrink-0 rounded-full" style="background:${e.color}"></span>
+            <span class="min-w-0 flex-1"><span class="block truncate font-medium">${esc(e.title)}</span>
+            <span class="block text-xs text-slate-500 tabular-nums dark:text-slate-400">${e.start <= t ? `<strong class="text-red-600 dark:text-red-400">${L('jetzt', 'now')}</strong> · ` : ''}${esc(data.days.find((d) => d.index === e.day)?.weekday || '')} ${hm(e.start)}–${hm(e.end)}</span></span>
+            ${isSel(e.guid) ? `<span class="self-center text-orange-500">${icon('check', 'size-4')}</span>` : ''}
+          </button>`).join('')}</div>` : ''}
+        ${here.length > today.length ? `<p class="mt-2 text-xs text-slate-500 dark:text-slate-400">${L(`und ${here.length - today.length} weitere`, `and ${here.length - today.length} more`)}</p>` : ''}
+      </div>`;
+    }
+    return `${detail}
+      <div class="${card} space-y-4">${Object.entries(MAP_KINDS).map(([kind, k]) => `
+        <section>
+          <h2 class="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">${k.label}</h2>
+          <div class="mt-1">${VENUE.places.filter((p) => p.kind === kind).map((p) => `
+            <button type="button" data-action="map-place" data-place="${p.id}" aria-pressed="${p === sel}" class="-mx-2 flex w-[calc(100%+1rem)] items-center gap-2.5 rounded-lg px-2 py-1.5 text-left text-sm hover:bg-slate-100 dark:hover:bg-ink-850 ${p === sel ? 'bg-slate-100 dark:bg-ink-850' : ''}">
+              <span class="flex w-9 shrink-0 justify-center">${swatch(p)}</span>
+              <span class="min-w-0 flex-1"><span class="font-medium">${esc(placeName(p))}</span>
+              <span class="block text-xs text-slate-500 dark:text-slate-400">${esc(placeWhere(p))}</span></span>
+            </button>`).join('')}</div>
+        </section>`).join('')}
+      </div>`;
+  }
+
+  function renderMap() {
+    const sel = VENUE.byId[route.o] || null, from = VENUE.byId[route.von] || null;
+    const way = sel && from && sel !== from ? VENUE.route(from, sel) : null;
+    const zoomBtn = (action, sign, label) => `<button type="button" data-action="${action}" aria-label="${label}" title="${label}" class="grid size-10 place-items-center rounded-lg border border-slate-200 bg-white text-xl font-semibold shadow-sm hover:bg-slate-50 dark:border-ink-700 dark:bg-ink-850 dark:hover:bg-ink-800">${sign}</button>`;
+    $('#view').innerHTML = `
+      <div class="mx-auto max-w-6xl px-3 py-4 pb-24 sm:px-5 lg:py-6 lg:pb-10">
+        <h1 class="mb-4 hidden text-2xl font-bold lg:block">${L('Karte', 'Map')}</h1>
+        <div class="grid grid-cols-[minmax(0,1fr)] items-start gap-4 lg:grid-cols-[minmax(0,1fr)_20rem]">
+          <div class="relative overflow-hidden rounded-xl border border-slate-200 bg-slate-50 lg:sticky lg:top-4 dark:border-ink-800 dark:bg-ink-900">
+            <div class="mx-auto lg:max-w-[calc((100dvh-8rem)*.835)]">${mapSvg(sel, from, way)}</div>
+            <div class="absolute bottom-3 left-3 flex flex-col gap-1.5">
+              ${zoomBtn('map-in', '+', L('Vergrößern', 'Zoom in'))}${zoomBtn('map-out', '−', L('Verkleinern', 'Zoom out'))}
+            </div>
+          </div>
+          <div class="space-y-4">${mapPanel(sel, from, way)}
+            <p class="text-xs text-slate-500 dark:text-slate-400">${L(`Vereinfachte, inoffizielle Karte nach Raumplan v${VENUE.version}, nicht maßstabsgetreu. Wegzeiten sind geschätzt, Räume können sich ändern.`, `Simplified, unofficial map based on room plan v${VENUE.version}, not to scale. Walking times are estimates, rooms may change.`)}</p>
+          </div>
+        </div>
+      </div>`;
+    setMapBox(mapBox);
+    bindMap($('#venue-map'));
+  }
+
+  // Verschieben mit Maus oder Finger, Zoomen mit zwei Fingern oder Strg/⌘ + Mausrad
+  function bindMap(svg) {
+    const pts = new Map();
+    let moved = false, startX = 0, startY = 0;
+    mapBusy = false;
+    const toMap = (x, y) => {
+      const r = svg.getBoundingClientRect();
+      return [mapBox.x + (x - r.left) / r.width * mapBox.w, mapBox.y + (y - r.top) / r.height * mapBox.h];
+    };
+    svg.addEventListener('pointerdown', (ev) => {
+      if (ev.pointerType === 'mouse' && ev.button !== 0) return;
+      if (!pts.size) { moved = false; startX = ev.clientX; startY = ev.clientY; }
+      pts.set(ev.pointerId, [ev.clientX, ev.clientY]);
+      mapBusy = true;
+    });
+    svg.addEventListener('pointermove', (ev) => {
+      const old = pts.get(ev.pointerId);
+      if (!old) return;
+      if (!moved) {
+        if (pts.size < 2 && Math.hypot(ev.clientX - startX, ev.clientY - startY) < 6) return;
+        moved = true;
+      }
+      // Erst beim Ziehen festhalten, sonst käme der Klick nicht beim Ort an
+      if (!svg.hasPointerCapture(ev.pointerId)) svg.setPointerCapture(ev.pointerId);
+      const cur = [ev.clientX, ev.clientY];
+      const scale = mapBox.w / svg.getBoundingClientRect().width;
+      if (pts.size === 1) {
+        setMapBox({ w: mapBox.w, x: mapBox.x - (cur[0] - old[0]) * scale, y: mapBox.y - (cur[1] - old[1]) * scale });
+      } else {
+        const other = [...pts.entries()].find(([id]) => id !== ev.pointerId)[1];
+        const before = Math.hypot(old[0] - other[0], old[1] - other[1]);
+        const after = Math.hypot(cur[0] - other[0], cur[1] - other[1]);
+        if (before > 0 && after > 0) zoomMap(after / before, ...toMap((cur[0] + other[0]) / 2, (cur[1] + other[1]) / 2));
+      }
+      pts.set(ev.pointerId, cur);
+    });
+    const up = (ev) => { pts.delete(ev.pointerId); mapBusy = pts.size > 0; };
+    ['pointerup', 'pointercancel', 'pointerleave'].forEach((n) => svg.addEventListener(n, (ev) => {
+      if (n === 'pointerleave' && svg.hasPointerCapture(ev.pointerId)) return;
+      up(ev);
+    }));
+    // Loslassen nach dem Ziehen wählt keinen Ort aus
+    svg.addEventListener('click', (ev) => { if (moved) { ev.preventDefault(); ev.stopPropagation(); moved = false; } }, true);
+    svg.addEventListener('wheel', (ev) => {
+      if (!ev.ctrlKey && !ev.metaKey) return;   // normales Rad scrollt die Seite
+      ev.preventDefault();
+      zoomMap(Math.exp(-clamp(ev.deltaY, -50, 50) * 0.01), ...toMap(ev.clientX, ev.clientY));
+    }, { passive: false });
+  }
+
+  // ---------------------------------------------------------------- Statistik
+  let statPast = false;   // nur bis jetzt zählen statt des ganzen Plans
+  const STAT_ROOMS = 10;  // längere Raumlisten: Rest zusammenfassen
+  const STAT_BREAK = 15;  // ab so vielen Minuten Lücke gilt es als Pause
+
+  // Nur das kuratierte Programm hat Kategorien (Tracks). Alles andere nach Art
+  // zusammenfassen; die Bezeichnungen im Fahrplan sind uneinheitlich („Workshop 50 Minutes“).
+  const STAT_TYPES = [
+    [/podcast/i, 'Podcasts'],
+    [/workshop/i, 'Workshops'],
+    [/meet-?up|treffen/i, L('Treffen', 'Meetups')],
+    [/performance|theater|concert|konzert|\bdj\b/i, L('Musik und Auftritte', 'Music and performances')],
+    [/talk|vortrag/i, L('Weitere Talks', 'Other talks')],
+  ];
+  const statCategory = (e) => e.track || (STAT_TYPES.find(([re]) => re.test(e.type)) || [])[1] || L('Sonstiges / selbst organisiert', 'Other / self-organized');
+
+  // Zahlen zu einer Auswahl. until = Zeitpunkt, nach dem nichts mehr zählt.
+  function planStats(until = Infinity) {
+    const items = myEvents().map((e) => { const w = win(e); return { e, from: w.from, to: Math.min(w.to, until) }; })
+      .filter((x) => x.to > x.from);
+    const mins = (x) => (x.to - x.from) / MIN;
+    const sum = (key) => {
+      const m = new Map();
+      items.forEach((x) => {
+        const k = key(x.e);
+        const r = m.get(k) || { key: k, min: 0, n: 0 };
+        r.min += mins(x); r.n++;
+        m.set(k, r);
+      });
+      return [...m.values()].sort((a, b) => b.min - a.min || b.n - a.n);
+    };
+    const total = items.reduce((s, x) => s + mins(x), 0);
+    // Überschneidungen und längste Strecke: Zeiten zu Blöcken zusammenlegen
+    let real = 0, end = -Infinity, run = null, longest = null;
+    items.forEach((x) => {
+      real += Math.max(0, x.to - Math.max(x.from, end)) / MIN;
+      if (run && x.from - end < STAT_BREAK * MIN) run.to = Math.max(run.to, x.to);
+      else run = { from: x.from, to: x.to };
+      if (!longest || run.to - run.from > longest.to - longest.from) longest = Object.assign({}, run);
+      end = Math.max(end, x.to);
+    });
+    // Wege zwischen aufeinanderfolgenden Talks eines Tages
+    const walk = { min: 0, n: 0, unknown: 0 };
+    items.forEach((x, i) => {
+      const p = items[i - 1];
+      if (!p || p.e.day !== x.e.day || (p.e.room === x.e.room && !x.e.open)) return;
+      const way = p.e.open || x.e.open ? null : VENUE.route(VENUE.find(p.e.room), VENUE.find(x.e.room));
+      if (!way) walk.unknown++;
+      else if (way.min) { walk.min += way.min; walk.n++; }
+    });
+    // Gemeinsam heißt: gleicher Talk und zur selben Zeit im Saal
+    const buddies = Object.entries(members).map(([pk, m]) => {
+      const r = { pk, name: m.name, gid: m.gid, n: 0, min: 0 };
+      items.forEach((x) => {
+        if (!m.sel[x.e.code]) return;
+        const w = winOf(x.e, m.sel[x.e.code]);
+        const both = (Math.min(w.to, x.to) - Math.max(w.from, x.from)) / MIN;
+        if (both > 0) { r.n++; r.min += both; }
+      });
+      return r;
+    }).sort((a, b) => b.n - a.n || b.min - a.min || a.name.localeCompare(b.name, LANG));
+    return {
+      n: items.length, total, overlap: total - real, longest, walk, buddies,
+      tracks: sum(statCategory), rooms: sum((e) => e.open ? '' : e.room), days: sum((e) => e.day), langs: sum((e) => langLabel(e.language)),
+    };
+  }
+
+  function renderStats() {
+    const t = now();
+    const started = t > (data.days[0]?.start ?? Infinity);
+    const s = planStats(statPast && started ? t : Infinity);
+    const muted = 'text-slate-500 dark:text-slate-400';
+    const card = 'rounded-xl border border-slate-200 bg-white p-4 dark:border-ink-800 dark:bg-ink-900';
+    const nTalks = (n) => n === 1 ? '1 Talk' : `${n} Talks`;
+    const minText = (m) => `${Math.round(m).toLocaleString(LANG)} min`;
+    const share = (m) => `${Math.round(m / s.total * 100)} %`;
+    const tile = (label, value, sub) => `
+      <div class="${card} !p-3">
+        <div class="text-xs ${muted}">${label}</div>
+        <div class="mt-0.5 text-xl font-bold sm:text-2xl">${value}</div>
+        <div class="mt-0.5 text-xs ${muted}">${sub}</div>
+      </div>`;
+    // Balkenliste: eine Farbe, jeder Wert steht dabei. max = Länge des vollen Balkens
+    const bars = (rows, max) => `<ul class="mt-3 space-y-2.5">${rows.map((r) => `
+      <li>
+        <div class="flex items-baseline gap-3 text-sm">
+          <span class="min-w-0 flex-1 truncate font-medium">${r.label}</span>
+          <span class="shrink-0 font-semibold tabular-nums">${r.value}</span>
+        </div>
+        <div class="mt-1 h-2" aria-hidden="true">${r.v > 0 ? `<div class="h-full min-w-1 rounded-r bg-orange-500" style="width:${(r.v / max * 100).toFixed(1)}%"></div>` : ''}</div>
+        <div class="mt-1 text-xs ${muted}">${r.sub}</div>
+      </li>`).join('')}</ul>`;
+    const block = (title, hint, body) => `
+      <section class="${card} min-w-0">
+        <h2 class="font-semibold">${title}</h2>
+        ${hint ? `<p class="text-xs ${muted}">${hint}</p>` : ''}
+        ${body}
+      </section>`;
+    const minBars = (rows, label) => bars(rows.map((r) => ({
+      label: label(r), v: r.min, value: minText(r.min), sub: `${nTalks(r.n)} · ${share(r.min)}`,
+    })), Math.max(...rows.map((r) => r.min)));
+
+    let body;
+    if (!s.n) {
+      body = `<div class="${card} mt-4 text-center">
+        <p class="font-semibold">${statPast && started ? L('Bis jetzt hattest du noch keinen Talk', 'You have not had a talk yet') : L('Noch keine Talks gewählt', 'No talks selected yet')}</p>
+        <p class="mt-1 text-sm ${muted}">${L('Sobald Talks in deinem Fahrplan stehen, siehst du hier, womit du deine Zeit verbringst.', 'Once your schedule has talks, you will see here how you spend your time.')}</p>
+        <a href="${hashFor({ view: 'kalender', day: route.day })}" class="${btnPrimary} mt-3">${icon('calendar', 'size-4')}${L('Zum Kalender', 'To the calendar')}</a>
+      </div>`;
+    } else {
+      const rooms = s.rooms.length > STAT_ROOMS ? s.rooms.slice(0, STAT_ROOMS - 1) : s.rooms;
+      const rest = s.rooms.slice(rooms.length);
+      const restRow = rest.length ? [rest.reduce((a, r) => ({ rest: rest.length, min: a.min + r.min, n: a.n + r.n }), { min: 0, n: 0 })] : [];
+      const days = data.days.map((d) => s.days.find((r) => r.key === d.index) || { key: d.index, min: 0, n: 0 });
+      const w = s.walk;
+      const buddyTop = Math.max(1, ...s.buddies.map((b) => b.n));
+      const buddyBody = !hasGroup()
+        ? `<p class="mt-2 text-sm">${L('In einer Gruppe siehst du hier, mit wem du die meisten Talks teilst.', 'In a group you will see here who you share the most talks with.')}</p>
+           <button type="button" data-action="group-create" class="${btnSoft} mt-3">${icon('users', 'size-4')}${L('Gruppe erstellen', 'Create group')}</button>`
+        : !s.buddies.length
+          ? `<p class="mt-2 text-sm">${L('In deiner Gruppe ist noch niemand außer dir.', 'Nobody else has joined your group yet.')}</p>
+             <button type="button" data-action="group-invite" class="${btnSoft} mt-3">${icon('share', 'size-4')}${L('Einladen', 'Invite')}</button>`
+          : bars(s.buddies.map((b) => ({
+            label: `<span class="mr-1.5 inline-grid size-5 place-items-center rounded-full align-middle text-[10px] font-semibold text-white" style="background:${memberColor(b.pk)}" aria-hidden="true">${esc(initials(b.name))}</span>${esc(b.name)}`,
+            v: b.n, value: nTalks(b.n),
+            sub: [b.n ? L(`${minText(b.min)} zusammen`, `${minText(b.min)} together`) : L('noch nichts gemeinsam', 'nothing in common yet'), gs.list.length > 1 && gById(b.gid) ? esc(gLabel(gById(b.gid))) : ''].filter(Boolean).join(' · '),
+          })), buddyTop);
+      body = `
+        <div class="mt-4 grid grid-cols-2 gap-2 lg:grid-cols-4">
+          ${tile(L('Zeit in Talks', 'Time in talks'), durLabel(Math.round(s.total)), minText(s.total) + (s.overlap >= 1 ? L(`, davon ${minText(s.overlap)} doppelt belegt`, `, ${minText(s.overlap)} of it double-booked`) : ''))}
+          ${tile('Talks', s.n, L(`im Schnitt ${minText(s.total / s.n)}`, `${minText(s.total / s.n)} on average`))}
+          ${tile(L('Zu Fuß unterwegs', 'Walking'), w.n || !w.unknown ? `${w.n ? L('ca. ', 'approx. ') : ''}${durLabel(w.min)}` : '–', L(`${w.n} ${w.n === 1 ? 'Weg' : 'Wege'} zwischen Räumen`, `${w.n} ${w.n === 1 ? 'walk' : 'walks'} between rooms`) + (w.unknown ? L(`, ${w.unknown} unbekannt`, `, ${w.unknown} unknown`) : ''))}
+          ${tile(L('Längste Strecke am Stück', 'Longest stretch'), durLabel(Math.round((s.longest.to - s.longest.from) / MIN)), L(`ohne ${STAT_BREAK} min Pause, ${esc(data.days.find((d) => s.longest.from < d.end)?.weekday || '')} ab ${hm(s.longest.from)}`, `without a ${STAT_BREAK} min break, ${esc(data.days.find((d) => s.longest.from < d.end)?.weekday || '')} from ${hm(s.longest.from)}`))}
+        </div>
+        <div class="mt-4 grid grid-cols-[minmax(0,1fr)] items-start gap-4 lg:grid-cols-2">
+          <div class="space-y-4">
+            ${block(L('Minuten pro Kategorie', 'Minutes per category'), L('Events außerhalb des Hauptprogramms nach Art', 'Events outside the main programme by type'), minBars(s.tracks, (r) => esc(r.key)))}
+            ${block(L('Minuten pro Tag', 'Minutes per day'), '', bars(days.map((r) => ({ label: esc(data.days.find((d) => d.index === r.key).label), v: r.min, value: minText(r.min), sub: nTalks(r.n) })), Math.max(...days.map((r) => r.min))))}
+          </div>
+          <div class="space-y-4">
+            ${block(L('Talk-Buddies', 'Talk buddies'), hasGroup() && s.buddies.length ? L('Wer mit dir zur selben Zeit im selben Talk sitzt', 'Who is in the same talk as you at the same time') : '', buddyBody)}
+            ${block(L('Minuten pro Raum', 'Minutes per room'), '', minBars([...rooms, ...restRow], (r) => r.rest ? L(`${r.rest} weitere Räume`, `${r.rest} more rooms`) : r.key ? roomLink(r.key) : L('Ort noch offen', 'Location TBD')))}
+            ${s.langs.length > 1 ? block(L('Minuten pro Sprache', 'Minutes per language'), '', minBars(s.langs, (r) => esc(r.key || L('Ohne Angabe', 'Not specified')))) : ''}
+          </div>
+        </div>
+        <p class="mt-4 text-xs ${muted}">${L('Gezählt wird nach deinen Komme- und Gehe-Zeiten. Überschneiden sich Talks, zählt jeder für sich. Wegzeiten sind geschätzt.', 'Counted using your arrive and leave times. If talks overlap, each one counts in full. Walking times are estimates.')}</p>`;
+    }
+    const chip = (past, label) => `<button type="button" data-action="stat-range" data-past="${past ? 1 : ''}" aria-pressed="${statPast === past}" class="rounded-full border px-3 py-1 text-sm font-medium transition-colors ${statPast === past
+      ? 'border-orange-500 bg-orange-500 text-white' : 'border-slate-200 hover:bg-slate-100 dark:border-ink-700 dark:hover:bg-ink-800'}">${label}</button>`;
+    $('#view').innerHTML = `
+      <div class="mx-auto max-w-5xl px-3 py-4 pb-24 sm:px-5 lg:py-6 lg:pb-10">
+        <div class="flex flex-wrap items-center gap-2">
+          <h1 class="mr-auto text-2xl font-bold">${L('Statistik', 'Statistics')}</h1>
+          ${started ? chip(false, L('Ganzer Plan', 'Whole plan')) + chip(true, L('Bis jetzt', 'So far')) : ''}
+        </div>
+        ${body}
+      </div>`;
   }
 
   // ---------------------------------------------------------------- Vortragende
@@ -1357,7 +1935,7 @@
           </div>
           <div class="sheet-body min-h-0 flex-1 overflow-y-auto overscroll-contain break-words px-4 py-4 sm:px-6">
             <div class="flex flex-wrap gap-x-4 gap-y-1.5 text-sm">
-              <span class="inline-flex items-center gap-1.5 font-medium">${icon('pin', 'size-4')}${roomLabel(e.room)}</span>
+              <span class="inline-flex items-center gap-1.5 font-medium">${icon('pin', 'size-4')}${roomLink(e.room)}</span>
               ${trackPill(e)}
               ${e.language ? `<span class="text-slate-600 dark:text-slate-400">${L('Sprache', 'Language')}: ${langLabel(e.language)}</span>` : ''}
               ${e.type ? `<span class="text-slate-600 dark:text-slate-400">${esc(e.type)}</span>` : ''}
@@ -2356,7 +2934,7 @@
               <div class="w-12 shrink-0 text-sm tabular-nums leading-tight"><div class="font-bold">${hm(e.start)}</div><div class="text-xs text-slate-500">${durLabel(e.dur)}</div></div>
               <div class="w-1 shrink-0 rounded-full" style="background:${e.color}"></div>
               <div class="min-w-0 flex-1">
-                <div class="inline-flex items-center gap-1 text-sm font-semibold text-slate-700 dark:text-slate-200">${icon('pin', 'size-3.5')}${roomLabel(e.room)}</div>
+                <div class="inline-flex items-center gap-1 text-sm font-semibold text-slate-700 dark:text-slate-200">${icon('pin', 'size-3.5')}${roomLink(e.room)}</div>
                 <h3 class="font-semibold leading-snug text-pretty">${esc(e.title)}</h3>
                 <div class="mt-1.5 flex flex-wrap gap-1.5">${who.map((p) => {
                   const w = winOf(e, p.sel[e.code]);
@@ -2412,7 +2990,7 @@
     const stamp = icsDate(Date.now());
     list.forEach((e) => {
       const w = win(e);
-      const r = data.roomByName[e.room];
+      const where = roomWhere(e.room);
       const desc = [
         e.persons.length ? L('Mit: ', 'With: ') + e.persons.map((p) => p.name).join(', ') : '',
         w.partial ? L(`Talk läuft ${hm(e.start)}–${hm(e.end)}`, `Talk runs ${hm(e.start)}–${hm(e.end)}`) : '',
@@ -2421,7 +2999,7 @@
       ].filter(Boolean).join('\n\n');
       lines.push('BEGIN:VEVENT', `UID:${e.guid}@mein-fahrplan`, `DTSTAMP:${stamp}`,
         `DTSTART:${icsDate(w.from)}`, `DTEND:${icsDate(w.to)}`,
-        `SUMMARY:${txt(e.title)}`, `LOCATION:${txt(e.room + (r && r.hall ? ' (' + r.hall + ')' : ''))}`,
+        `SUMMARY:${txt(e.title)}`, `LOCATION:${txt(e.room + (where ? ' (' + where + ')' : ''))}`,
         `DESCRIPTION:${txt(desc)}`, e.url ? `URL:${e.url}` : '', e.track ? `CATEGORIES:${txt(e.track)}` : '',
         'BEGIN:VALARM', 'ACTION:DISPLAY', 'TRIGGER:-PT10M', `DESCRIPTION:${txt(e.title + ' in ' + e.room)}`, 'END:VALARM',
         'END:VEVENT');
@@ -2488,7 +3066,7 @@
     ['start', 'star', 'Picking talks', `
       <p>In the <b>calendar</b> (all halls side by side) or the <b>list</b>, tap <b>＋</b> on a talk. An orange tick shows it is selected. Tap again to remove it.</p>
       <ul>
-        <li>Switch the <b>day</b> at the top. Use the room buttons to hide halls.</li>
+        <li>Switch the <b>day</b> at the top. Under <b>“Rooms”</b> you can hide halls. With a mouse, <b>click and drag</b> between talks to move the calendar in any direction. On the far right, <b>“No fixed room”</b> lists events whose location is still open or only described.</li>
         <li><b>“Highlight mine only”</b> greys out everything else.</li>
         <li>In the list you can <b>search</b> by title, person or topic.</li>
         <li>If two selected talks overlap, they are marked <b>“Overlap”</b>.</li>
@@ -2497,7 +3075,13 @@
       <p>Tap a talk to open its details. There you can set <b>when you arrive and leave</b> if you only see part of it, and write a <b>note</b>.</p>
       <p>These times also count for overlaps: if you leave early, the next talk may fit after all.</p>`],
     ['mein', 'star', 'My schedule', `
-      <p><b>My schedule</b> shows only your talks, sorted by day, with room and times. At the top you see what is <b>on now</b> and what is <b>up next</b>.</p>`],
+      <p><b>My schedule</b> shows only your talks, sorted by day, with room and times. At the top you see what is <b>on now</b> and what is <b>up next</b>.</p>
+      <p>Between two talks you see the estimated walk. <b>“tight!”</b> means the break is barely enough for it, or too short.</p>`],
+    ['karte', 'map', 'Map', `
+      <p>The <b>Map</b> (in the menu) shows halls, rooms and entrances. Tap a room to see where it is and what is on there. <b>“Route from here”</b> estimates the walk to a second room. Rooms in your schedule and in the talk details link to the map.</p>
+      <p>Zoom with <b>+ / −</b> or two fingers. A dashed outline means the position is only approximate. The map also works offline.</p>`],
+    ['statistik', 'chart', 'Statistics', `
+      <p><b>Statistics</b> (in the menu) adds up your minutes per category, day, room and language. In a group, <b>Talk buddies</b> shows who shares the most talks with you. During the congress, <b>“So far”</b> only counts what has already happened.</p>`],
     ['link', 'share', 'Stored in the link', `
       <p>Your selection with times and notes lives <b>compressed in the page address</b>. There is no account and no server.</p>
       <ul>
@@ -2556,7 +3140,7 @@
       ['start', 'star', 'Talks auswählen', `
         <p>Im <b>Kalender</b> (alle Säle nebeneinander) oder in der <b>Liste</b> tippst du bei einem Talk auf <b>＋</b>. Ein orangefarbener Haken zeigt: gewählt. Nochmal tippen entfernt ihn.</p>
         <ul>
-          <li>Oben wechselst du den <b>Tag</b>. Mit den Raum-Knöpfen blendest du Säle aus.</li>
+          <li>Oben wechselst du den <b>Tag</b>. Unter <b>„Räume“</b> blendest du Säle aus. Mit der Maus verschiebst du den Kalender bei <b>gedrückter Taste</b> zwischen den Talks in alle Richtungen. Ganz rechts unter <b>„Ohne festen Raum“</b> stehen Events, deren Ort noch offen oder nur beschrieben ist.</li>
           <li><b>„Nur meine hervorheben“</b> graut alles andere aus.</li>
           <li>In der Liste kannst du nach Titel, Person oder Thema <b>suchen</b>.</li>
           <li>Überschneiden sich zwei gewählte Talks, steht <b>„Überschneidung“</b> daran.</li>
@@ -2565,7 +3149,13 @@
         <p>Tippe auf einen Talk, um die Details zu öffnen. Dort kannst du eintragen, <b>wann du kommst und gehst</b>, falls du nur einen Teil siehst, und eine <b>Notiz</b> schreiben.</p>
         <p>Die Zeiten zählen auch bei Überschneidungen: Gehst du früher, passt der nächste Talk vielleicht doch.</p>`],
       ['mein', 'star', 'Mein Fahrplan', `
-        <p>Unter <b>Mein Fahrplan</b> stehen nur deine Talks, nach Tagen sortiert, mit Raum und Zeiten. Oben siehst du, was <b>gerade läuft</b> und was <b>als Nächstes</b> kommt.</p>`],
+        <p>Unter <b>Mein Fahrplan</b> stehen nur deine Talks, nach Tagen sortiert, mit Raum und Zeiten. Oben siehst du, was <b>gerade läuft</b> und was <b>als Nächstes</b> kommt.</p>
+        <p>Zwischen zwei Talks steht der geschätzte Weg. <b>„knapp!“</b> heißt: Die Pause reicht dafür gerade so oder nicht.</p>`],
+      ['karte', 'map', 'Karte', `
+        <p>Die <b>Karte</b> (im Menü) zeigt Hallen, Räume und Eingänge. Tippe auf einen Raum, um zu sehen, wo er liegt und was dort läuft. <b>„Weg von hier“</b> schätzt den Weg zu einem zweiten Raum. Räume in deinem Fahrplan und in den Talk-Details führen direkt zur Karte.</p>
+        <p>Zoomen mit <b>+ / −</b> oder zwei Fingern. Ein gestrichelter Rand heißt: Lage nur ungefähr bekannt. Die Karte geht auch offline.</p>`],
+      ['statistik', 'chart', 'Statistik', `
+        <p>Die <b>Statistik</b> (im Menü) zählt deine Minuten pro Kategorie, Tag, Raum und Sprache zusammen. In einer Gruppe zeigt <b>Talk-Buddies</b>, wer die meisten Talks mit dir teilt. Während des Congress zählt <b>„Bis jetzt“</b> nur, was schon vorbei ist.</p>`],
       ['link', 'share', 'Gespeichert im Link', `
         <p>Deine Auswahl mit Zeiten und Notizen steckt <b>komprimiert in der Adresse</b> der Seite. Es gibt kein Konto und keinen Server.</p>
         <ul>
@@ -2653,6 +3243,8 @@
     else if (route.view === 'liste') renderList();
     else if (route.view === 'mein') renderMine();
     else if (route.view === 'gruppe') renderGroupView();
+    else if (route.view === 'karte') renderMap();
+    else if (route.view === 'statistik') renderStats();
     else if (route.view === 'anleitung') renderHelp();
     else renderSpeakers();
     if (opts && opts.scroll) { if (route.view !== 'kalender') main.scrollTop = 0; }
@@ -2682,10 +3274,23 @@
       store.settings.theme = next.id; store.settings.themeChosen = true; save(); applyTheme(); render();
       toast(`${L('Darstellung', 'Appearance')}: ${next.label}`);
     },
+    // Auswahl auf der Karte ersetzt den Eintrag: „Zurück“ führt zur vorigen Ansicht
+    'map-place': (t) => {
+      const inList = !t.closest('svg');
+      location.replace(hashFor(Object.assign({}, route, { o: t.dataset.place, e: null })));
+      if (inList) $('#main').scrollTop = 0;
+    },
+    'map-from': () => location.replace(hashFor(Object.assign({}, route, { von: route.o, o: null, e: null }))),
+    'map-clear': () => location.replace(hashFor(Object.assign({}, route, { von: null, o: null, e: null }))),
+    'stat-range': (t) => { statPast = !!t.dataset.past; render(); },
+    'map-in': () => zoomMap(1.6),
+    'map-out': () => zoomMap(1 / 1.6),
     'list-day': (t) => { listState.day = t.dataset.day; renderList(); },
     'list-mine': () => { listState.mine = !listState.mine; renderList(); },
     'list-filters': () => { listState.open = !listState.open; renderList(); },
     'list-reset': () => { Object.assign(listState, { q: '', day: '', track: '', room: '', lang: '', mine: false }); renderList(); },
+    'cal-rooms': () => { calRoomsOpen = !calRoomsOpen; render(); },
+    'cal-rooms-all': () => { store.settings.hiddenRooms = []; save(); render(); },
     room: (t) => {
       const name = t.dataset.room;
       const h = new Set(store.settings.hiddenRooms || []);
@@ -2758,6 +3363,10 @@
     if ((ev.key === 'Enter' || ev.key === ' ') && ev.target.matches('[role="button"][data-open]')) {
       ev.preventDefault(); ev.target.click();
     }
+    // SVG-Elemente haben kein click()
+    if ((ev.key === 'Enter' || ev.key === ' ') && ev.target.matches('svg [data-place]')) {
+      ev.preventDefault(); ev.target.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+    }
   });
   document.addEventListener('change', (ev) => {
     const t = ev.target;
@@ -2800,7 +3409,7 @@
   setInterval(() => {
     applyTheme();
     const busy = document.activeElement && document.activeElement.matches('input, textarea, select');
-    if (!busy && !$('#dialog-root').innerHTML && (route.view === 'kalender' || route.view === 'mein' || route.view === 'gruppe')) render();
+    if (!busy && !$('#dialog-root').innerHTML && (route.view === 'kalender' || route.view === 'mein' || route.view === 'gruppe' || (route.view === 'karte' && !mapBusy))) render();
   }, 60 * 1000);
   // Alle 10 Minuten nach Fahrplan-Änderungen schauen
   setInterval(() => {

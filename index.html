@@ -22,7 +22,7 @@
        APP_VERSION: bei jedem Upload erhöhen (auch unten bei ?v=…). Die Startseite
        wird nie gecacht, deshalb holen Browser und CDN dann sofort die neuen Dateien. -->
   <script data-cfasync="false">
-    window.APP_VERSION = '58';
+    window.APP_VERSION = '60';
     (function () {
       var theme = 'system';
       try {
@@ -66,7 +66,15 @@
     .help-body ul { list-style: disc; padding-left: 1.25rem; } .help-body ol { list-style: decimal; padding-left: 1.25rem; } .help-body li + li { margin-top: .25rem; }
   </style>
   <style>
+    /* Breite einer Raumspalte im Kalender */
+    :root { --cal-col: 10rem; }
+    @media (min-width: 640px) { :root { --cal-col: 13rem; } }
+    /* Nur sehr lange Wörter trennen, sonst ganze Wörter umbrechen */
+    @supports (hyphenate-limit-chars: 16 6 6) { .cal-title { hyphens: auto; hyphenate-limit-chars: 16 6 6; } }
     .cal-grid { display: grid; position: relative; }
+    /* Zwischen den Talks mit der Maus verschiebbar (siehe app.js), Text auf Talks markierbar */
+    @media (hover: hover) and (pointer: fine) { .cal-grid { cursor: grab; -webkit-user-select: none; user-select: none; } .cal-grid [data-open] { -webkit-user-select: text; user-select: text; } }
+    body.cal-pan, body.cal-pan * { cursor: grabbing !important; }
     #status-strip { position: fixed; top: 0; left: 0; right: 0; height: calc(env(safe-area-inset-top) + 1px); background: #ffffff; z-index: 200; pointer-events: none; }
     .dark #status-strip { background: #0a0e1a; }
     /* iOS (Web-App und Safari) färbt die Statusleiste nach dem oberen Rand der Seite
@@ -153,9 +161,11 @@
   <input type="file" id="import-file" accept="application/json,.json" class="hidden">
 
   <!-- Mitgelieferte Kopie des Fahrplans (wird live aktualisiert, wenn online) -->
-  <script data-cfasync="false" src="data/schedule.js?v=58" defer></script>
-  <script data-cfasync="false" src="app.js?v=58" defer></script>
+  <script data-cfasync="false" src="data/schedule.js?v=60" defer></script>
+  <!-- Gelände: Hallen, Räume und Wege für die Karte -->
+  <script data-cfasync="false" src="data/venue.js?v=60" defer></script>
+  <script data-cfasync="false" src="app.js?v=60" defer></script>
   <!-- Gruppen-Sync über Nostr (lädt nostr-tools erst bei Bedarf) -->
-  <script data-cfasync="false" type="module" src="group.js?v=58"></script>
+  <script data-cfasync="false" type="module" src="group.js?v=60"></script>
 </body>
 </html>

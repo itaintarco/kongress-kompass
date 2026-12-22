@@ -36,6 +36,8 @@ Group sync works on the demo too: **Group → Create group** creates your own en
 | Calendar | Rooms as columns, days, room filter, “now” line, highlight own talks |
 | List | Full-text search, filters day / track / room / language / “only mine” |
 | My schedule | Talks per day, now / next, breaks, room changes, overlaps with “where to go” |
+| Map | Vector map of the venue: tap a room for its location and what is on, estimated walking time between rooms |
+| Statistics | Minutes per category, day, room and language, walking time, talk buddies (group members with the most shared talks) |
 | Times | Arrive / leave per talk, notes |
 | Plan link | Selection compressed into the URL fragment (`p=`) |
 | Groups | Several groups at once, one plan per person, combined plan per group or for all, person filter, “only shared talks”, status per group |
@@ -85,6 +87,7 @@ app.js                App logic, routing, rendering (no framework)
 group.js              Nostr sync (ES module)
 sw.js                 Service worker
 data/schedule.js      Copy of the schedule (fallback)
+data/venue.js         Halls, rooms and paths for the map and walking times
 manifest.webmanifest  PWA manifest
 icon.svg              App icon
 .nojekyll             GitHub Pages: no Jekyll processing
@@ -98,13 +101,14 @@ External resources (loaded at runtime):
 | [`nostr-tools@2`](https://github.com/nbd-wtf/nostr-tools) | esm.sh | when a group is used |
 | [`qrcode-generator@1.4.4`](https://github.com/kazuhikoarase/qrcode-generator) | esm.sh | for the QR code |
 
-Routing is hash-based, `#/<view>?day=&e=&p=`. Views: `kalender`, `liste`, `mein`, `gruppe`, `vortragende`, `anleitung`.
+Routing is hash-based, `#/<view>?day=&e=&p=`. Views: `kalender`, `liste`, `mein`, `gruppe`, `vortragende`, `karte`, `statistik`, `anleitung`. The map also takes `o=<place>` and `von=<place>` (start of a route).
 
 ---
 
 ## Schedule data
 
 - Source: `https://api.events.ccc.de/congress/2026/schedule.json`
+- Events without an official room are missing there. They come from `https://api.events.ccc.de/congress/2026/ical/events/` (matched by GUID, at most every 30 min) and appear in the calendar column “Ohne festen Raum”. The API docs list authentication for this endpoint, but it currently answers without; if it fails, the last loaded state stays.
 - Fetched on start, then every 10 min
 - Fallback chain: network → `localStorage` → `data/schedule.js`
 
@@ -116,6 +120,16 @@ Refresh the fallback:
 
 ---
 
+## Venue data
+
+`data/venue.js` holds hall outlines, rooms and the path network. The drawing is our own simplified one, based on room plan v4.1 and the room list on the congress website.
+
+- **Room moved or renamed:** edit its entry in `places`; `names` lists further spellings used in the schedule. Rooms without an entry work as before, just without a map link.
+- **Walking times** are estimates from the path length plus time per floor. Adjust them in `WALK`.
+- “tight!” in My schedule: break shorter than the walk plus 3 min, or under 10 min if a location is unknown.
+
+---
+
 ## Plan encoding (`p=`)
 
 ```
@@ -124,6 +138,7 @@ prefix: 1 = raw, 2 = deflate
 ```
 
 Per talk: ID delta to the previous ID, flags, optional arrive/leave (minutes from start), note (UTF-8).
+Events without an official room have no numeric ID. They follow in an optional second section: count, then per event the first 6 bytes of the GUID, flags, times and note as above. Versions before 59 ignore that section.
 Rule of thumb: 31 talks with notes ≈ 100 characters. The legacy format `t=CODE~arrive~leave~note,…` is still read.
 
 ---
@@ -192,7 +207,7 @@ Triggers: `visibilitychange` (at most every 2 min), `online`, 8 s after start, e
 
 ### Release
 
-1. In `index.html`, set `window.APP_VERSION` **and** all three `?v=` (`data/schedule.js`, `app.js`, `group.js`) to the same new number (currently `58`).
+1. In `index.html`, set `window.APP_VERSION` **and** all three `?v=` (`data/schedule.js`, `app.js`, `group.js`) to the same new number (currently `59`).
 2. Upload the changed files (or push, for GitHub Pages).
 
 New file names → no stale browser or CDN cache; `sw.js?v=N` registers again.
