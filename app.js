@@ -1544,7 +1544,41 @@
     setMapBox({ w, x: cx - (cx - mapBox.x) * k, y: cy - (cy - mapBox.y) * k });
   }
 
-  function mapSvg(sel, from, way) {
+  // Nächster Talk aus dem eigenen Plan mit seinem Ort (mehrtägige Events zählen nicht)
+  function mapNext() {
+    const t = now();
+    const e = myEvents().find((x) => { const w = win(x); return w.from > t && !isLong(w); });
+    return e ? { e, w: win(e), t, place: e.open ? null : VENUE.find(e.room) } : null;
+  }
+  // Ring und Uhrzeit am Raum des nächsten Talks
+  function mapNextMark(next) {
+    const p = next && next.place;
+    if (!p || !p.at) return '';
+    const [bx, by] = p.badge || [p.x, p.y];
+    const r = p.kind === 'stage' ? 17 : 13, w = p.sign.length > 2 ? 19 : r;
+    const ty = by - r - 34;
+    return `<g class="pointer-events-none" data-map-next="${p.id}">
+      <rect x="${bx - w - 13}" y="${by - r - 13}" width="${2 * w + 26}" height="${2 * r + 26}" rx="${r + 13}" stroke-width="6" class="fill-none stroke-sky-500 motion-safe:animate-pulse"/>
+      <rect x="${bx - 34}" y="${ty - 15}" width="68" height="30" rx="15" stroke-width="2.5" class="fill-sky-600 stroke-white"/>
+      <text x="${bx}" y="${ty}" dy=".36em" text-anchor="middle" font-size="20" font-weight="700" class="fill-white">${hm(next.w.from)}</text>
+    </g>`;
+  }
+  function mapNextCard(next) {
+    if (!next) return '';
+    const { e, w, t, place } = next;
+    const attr = place ? `data-action="map-place" data-place="${place.id}"` : `data-open="${esc(e.guid)}"`;
+    return `<button type="button" ${attr} class="flex w-full min-w-0 items-stretch gap-3 rounded-xl border border-sky-500 bg-white p-3 text-left hover:shadow-md dark:bg-ink-900">
+      <span class="w-1.5 shrink-0 rounded-full bg-sky-500"></span>
+      <span class="min-w-0 flex-1">
+        <span class="block text-xs font-semibold uppercase tracking-wide text-sky-700 dark:text-sky-400">${L('Dein nächster Talk', 'Your next talk')}</span>
+        <span class="mt-0.5 block truncate font-semibold">${esc(e.title)}</span>
+        <span class="mt-0.5 block text-sm text-slate-600 dark:text-slate-400">${hm(w.from)} ${relLabel(w.from - t)} · ${roomLabel(e.room)}</span>
+        ${place && place.at ? '' : `<span class="mt-0.5 block text-xs text-slate-500 dark:text-slate-400">${L('Lage nicht bekannt, deshalb nicht auf der Karte markiert.', 'Position unknown, so it is not marked on the map.')}</span>`}
+      </span>
+    </button>`;
+  }
+
+  function mapSvg(sel, from, way, next) {
     const place = (p) => {
       if (!p.at) return '';
       const k = MAP_KINDS[p.kind], on = p === sel || p === from;
@@ -1586,10 +1620,11 @@
       <g class="pointer-events-none">
         ${VENUE.halls.filter((h) => h.label).map((h) => `<text x="${h.label[0]}" y="${h.label[1]}" dy=".36em" text-anchor="middle" font-size="21" font-weight="800" stroke-width="4" paint-order="stroke" class="fill-slate-700 stroke-white/70 dark:fill-slate-100 dark:stroke-ink-950/70">${h.id}</text>`).join('')}
       </g>
+      ${mapNextMark(next)}
     </svg>`;
   }
 
-  function mapPanel(sel, from, way) {
+  function mapPanel(sel, from, way, next) {
     const swatch = (p) => `<span class="inline-grid h-6 min-w-6 shrink-0 place-items-center px-1 text-xs font-bold text-white ${MAP_KINDS[p.kind].bg} ${p.kind === 'sos' ? 'rounded' : 'rounded-full'}">${p.sign || '–'}</span>`;
     const card = 'rounded-xl border border-slate-200 bg-white p-4 dark:border-ink-800 dark:bg-ink-900';
     const muted = 'text-sm text-slate-600 dark:text-slate-400';
@@ -1627,7 +1662,7 @@
         ${here.length > today.length ? `<p class="mt-2 text-xs text-slate-500 dark:text-slate-400">${L(`und ${here.length - today.length} weitere`, `and ${here.length - today.length} more`)}</p>` : ''}
       </div>`;
     }
-    return `${detail}
+    return `${detail}${mapNextCard(next)}
       <div class="${card} space-y-4">${Object.entries(MAP_KINDS).map(([kind, k]) => `
         <section>
           <h2 class="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">${k.label}</h2>
@@ -1644,18 +1679,19 @@
   function renderMap() {
     const sel = VENUE.byId[route.o] || null, from = VENUE.byId[route.von] || null;
     const way = sel && from && sel !== from ? VENUE.route(from, sel) : null;
+    const next = mapNext();
     const zoomBtn = (action, sign, label) => `<button type="button" data-action="${action}" aria-label="${label}" title="${label}" class="grid size-10 place-items-center rounded-lg border border-slate-200 bg-white text-xl font-semibold shadow-sm hover:bg-slate-50 dark:border-ink-700 dark:bg-ink-850 dark:hover:bg-ink-800">${sign}</button>`;
     $('#view').innerHTML = `
       <div class="mx-auto max-w-6xl px-3 py-4 pb-24 sm:px-5 lg:py-6 lg:pb-10">
         <h1 class="mb-4 hidden text-2xl font-bold lg:block">${L('Karte', 'Map')}</h1>
         <div class="grid grid-cols-[minmax(0,1fr)] items-start gap-4 lg:grid-cols-[minmax(0,1fr)_20rem]">
           <div class="relative overflow-hidden rounded-xl border border-slate-200 bg-slate-50 lg:sticky lg:top-4 dark:border-ink-800 dark:bg-ink-900">
-            <div class="mx-auto lg:max-w-[calc((100dvh-8rem)*.835)]">${mapSvg(sel, from, way)}</div>
+            <div class="mx-auto lg:max-w-[calc((100dvh-8rem)*.835)]">${mapSvg(sel, from, way, next)}</div>
             <div class="absolute bottom-3 left-3 flex flex-col gap-1.5">
               ${zoomBtn('map-in', '+', L('Vergrößern', 'Zoom in'))}${zoomBtn('map-out', '−', L('Verkleinern', 'Zoom out'))}
             </div>
           </div>
-          <div class="space-y-4">${mapPanel(sel, from, way)}
+          <div class="space-y-4">${mapPanel(sel, from, way, next)}
             <p class="text-xs text-slate-500 dark:text-slate-400">${L(`Vereinfachte, inoffizielle Karte nach Raumplan v${VENUE.version}, nicht maßstabsgetreu. Wegzeiten sind geschätzt, Räume können sich ändern.`, `Simplified, unofficial map based on room plan v${VENUE.version}, not to scale. Walking times are estimates, rooms may change.`)}</p>
           </div>
         </div>
@@ -3097,8 +3133,9 @@
       <p><b>My schedule</b> shows only your talks, sorted by day, with room and times. At the top you see what is <b>on now</b> and what is <b>up next</b>.</p>
       <p>Between two talks you see the estimated walk. <b>“tight!”</b> means the break is barely enough for it, or too short.</p>`],
     ['karte', 'map', 'Map', `
-      <p>The <b>Map</b> (in the menu) shows halls, rooms and entrances. Tap a room to see where it is and what is on there. <b>“Route from here”</b> estimates the walk to a second room. Rooms in your schedule and in the talk details link to the map.</p>
-      <p>Zoom with <b>+ / −</b> or two fingers. A dashed outline means the position is only approximate. The map also works offline.</p>`],
+      <p>The <b>Map</b> (in the menu, on the phone also at the bottom) shows halls, rooms and entrances. Tap a room to see where it is and what is on there. <b>“Route from here”</b> estimates the walk to a second room. Rooms in your schedule and in the talk details link to the map.</p>
+      <p>Zoom with <b>+ / −</b> or two fingers. A dashed outline means the position is only approximate. The map also works offline.</p>
+      <p>The room of <b>your next talk</b> has a blue ring with the start time.</p>`],
     ['statistik', 'chart', 'Statistics', `
       <p><b>Statistics</b> (in the menu) adds up your minutes per category, day, room and language. In a group, <b>Talk buddies</b> shows who shares the most talks with you. During the congress, <b>“So far”</b> only counts what has already happened.</p>`],
     ['link', 'share', 'Stored in the link', `
@@ -3171,8 +3208,9 @@
         <p>Unter <b>Mein Fahrplan</b> stehen nur deine Talks, nach Tagen sortiert, mit Raum und Zeiten. Oben siehst du, was <b>gerade läuft</b> und was <b>als Nächstes</b> kommt.</p>
         <p>Zwischen zwei Talks steht der geschätzte Weg. <b>„knapp!“</b> heißt: Die Pause reicht dafür gerade so oder nicht.</p>`],
       ['karte', 'map', 'Karte', `
-        <p>Die <b>Karte</b> (im Menü) zeigt Hallen, Räume und Eingänge. Tippe auf einen Raum, um zu sehen, wo er liegt und was dort läuft. <b>„Weg von hier“</b> schätzt den Weg zu einem zweiten Raum. Räume in deinem Fahrplan und in den Talk-Details führen direkt zur Karte.</p>
-        <p>Zoomen mit <b>+ / −</b> oder zwei Fingern. Ein gestrichelter Rand heißt: Lage nur ungefähr bekannt. Die Karte geht auch offline.</p>`],
+        <p>Die <b>Karte</b> (im Menü, auf dem Handy auch unten) zeigt Hallen, Räume und Eingänge. Tippe auf einen Raum, um zu sehen, wo er liegt und was dort läuft. <b>„Weg von hier“</b> schätzt den Weg zu einem zweiten Raum. Räume in deinem Fahrplan und in den Talk-Details führen direkt zur Karte.</p>
+        <p>Zoomen mit <b>+ / −</b> oder zwei Fingern. Ein gestrichelter Rand heißt: Lage nur ungefähr bekannt. Die Karte geht auch offline.</p>
+        <p>Der Raum <b>deines nächsten Talks</b> hat einen blauen Ring mit der Startzeit.</p>`],
       ['statistik', 'chart', 'Statistik', `
         <p>Die <b>Statistik</b> (im Menü) zählt deine Minuten pro Kategorie, Tag, Raum und Sprache zusammen. In einer Gruppe zeigt <b>Talk-Buddies</b>, wer die meisten Talks mit dir teilt. Während des Congress zählt <b>„Bis jetzt“</b> nur, was schon vorbei ist.</p>`],
       ['link', 'share', 'Gespeichert im Link', `

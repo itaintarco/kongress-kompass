@@ -36,7 +36,7 @@ Group sync works on the demo too: **Group → Create group** creates your own en
 | Calendar | Rooms as columns, days, room filter, “now” line, highlight own talks |
 | List | Full-text search, filters day / track / room / language / “only mine” |
 | My schedule | Talks per day, now / next, breaks, room changes, overlaps with “where to go” |
-| Map | Vector map of the venue: tap a room for its location and what is on, estimated walking time between rooms |
+| Map | Vector map of the venue: tap a room for its location and what is on, estimated walking time between rooms, marks the room of your next talk |
 | Statistics | Minutes per category, day, room and language, walking time, talk buddies (group members with the most shared talks) |
 | Times | Arrive / leave per talk, notes |
 | Plan link | Selection compressed into the URL fragment (`p=`) |
@@ -207,7 +207,7 @@ Triggers: `visibilitychange` (at most every 2 min), `online`, 8 s after start, e
 
 ### Release
 
-1. In `index.html`, set `window.APP_VERSION` **and** all four `?v=` (`data/schedule.js`, `data/venue.js`, `app.js`, `group.js`) to the same new number (currently `61`).
+1. In `index.html`, set `window.APP_VERSION` **and** all four `?v=` (`data/schedule.js`, `data/venue.js`, `app.js`, `group.js`) to the same new number (currently `62`).
 2. Upload the changed files (or push, for GitHub Pages).
 
 New file names → no stale browser or CDN cache; `sw.js?v=N` registers again.
