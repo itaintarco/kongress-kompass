@@ -153,9 +153,10 @@ group key (invite link)                     personal key
 
 | Aspect | Implementation |
 |---|---|
-| Event | kind `30078` (NIP-78, parameterized replaceable), content `{ name, p }` – only your own plan |
+| Event | kind `30078` (NIP-78, parameterized replaceable), content `{ name, p, rm? }` – only your own plan |
 | Several groups | your plan is published into every group you are in, each time signed with that group's own personal key, so groups cannot link you; nothing read from one group is sent to another |
 | Write access | relays replace only events of the same author → nobody can overwrite another person's plan, no conflicts between people |
+| Deleting a member | nobody can delete another author's event, so your own event carries `rm: { <pubkey>: <created_at> }`; every client (version 63+) hides that plan until its author publishes a newer one |
 | Saving | automatic, 2.5 s debounce; errors retry on the next sync |
 | Sync | on start, every 60 s while visible, `visibilitychange`, `online` |
 | Relays | `RELAYS` in [`group.js`](group.js) |
@@ -174,7 +175,7 @@ group key (invite link)                     personal key
 
 | Link | Allows |
 |---|---|
-| Invite (`g=`) | read all plans, add yourself |
+| Invite (`g=`) | read all plans, add yourself, hide members (`rm`) |
 | Device link (`ich=`) | change your own plan → send it only to yourself |
 
 ---
@@ -207,8 +208,8 @@ Triggers: `visibilitychange` (at most every 2 min), `online`, 8 s after start, e
 
 ### Release
 
-1. In `index.html`, set `window.APP_VERSION` **and** all four `?v=` (`data/schedule.js`, `data/venue.js`, `app.js`, `group.js`) to the same new number (currently `62`).
-2. Upload the changed files (or push, for GitHub Pages).
+1. In `index.html`, set `window.APP_VERSION` **and** all four `?v=` (`data/schedule.js`, `data/venue.js`, `app.js`, `group.js`) to the same new number (currently `63`).
+2. GitHub Pages: push. Own web server: run `./build.sh` and upload the contents of `build/` (only the files the site needs; the script stops if the version numbers do not match).
 
 New file names → no stale browser or CDN cache; `sw.js?v=N` registers again.
 Cloudflare: script tags carry `data-cfasync="false"` (Rocket Loader).

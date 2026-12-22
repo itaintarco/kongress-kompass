@@ -2210,7 +2210,8 @@
   // gs.me   = eigener Plan über alle Gruppen: name (Standard-Name), base (Zeitstempel
   //           des neuesten bekannten eigenen Events), baseP (dessen Plan), syncedKey
   // gs.list = [{ id, skHex, label, meSk, mePk, name, sharedKey, needsShare,
-  //             lastLoad, lastSave, loadError, saveError, members: {pk: {name, p, created_at}} }]
+  //             lastLoad, lastSave, loadError, saveError, members: {pk: {name, p, created_at}},
+  //             rm: {pk: created_at} von mir gelöschte Mitglieder }]
   const newId = () => Array.from(crypto.getRandomValues(new Uint8Array(6)), (b) => b.toString(16).padStart(2, '0')).join('');
   let gs = loadGroups();
   let members = {}; // pk -> { name, created_at, sel, gid } (entpackt, ohne mich, aus allen Gruppen)
@@ -2438,6 +2439,37 @@
     await shareAll();
   }
 
+  // Mitglieder löschen: Den Plan einer anderen Person kann auf den Relays niemand
+  // entfernen (fremder Schlüssel). Deshalb steht im EIGENEN Event eine Liste
+  // rm: { pk: created_at }. Alle in der Gruppe blenden diese Pläne aus, solange sie
+  // nicht neuer sind – ändert die Person ihren Plan, ist sie wieder da.
+  function rmOf(m) {
+    const out = {};
+    const rm = m && m.data && m.data.rm;
+    if (!rm || typeof rm !== 'object') return out;
+    for (const [pk, at] of Object.entries(rm)) {
+      // Nichts aus der Zukunft annehmen, sonst wäre jemand dauerhaft ausgesperrt
+      if (/^[0-9a-f]{64}$/.test(pk) && Number.isFinite(at) && at <= m.created_at + 3600) out[pk] = at;
+    }
+    return out;
+  }
+  // Löschungen aller Mitglieder zusammen. Hält nebenbei die eigene Liste (g.rm)
+  // mit dem anderen Gerät gleich.
+  function removedIn(g, list, own) {
+    const all = {};
+    const add = (to, rm) => { for (const [pk, at] of Object.entries(rm)) to[pk] = Math.max(to[pk] || 0, at); };
+    const ownRm = rmOf(own);
+    const mine = Object.assign({}, g.rm);
+    add(mine, ownRm);
+    // Wer seitdem etwas geändert hat, ist wieder da: Eintrag fällt weg
+    list.forEach((m) => { if (mine[m.pubkey] < m.created_at) delete mine[m.pubkey]; });
+    g.rm = mine;
+    if (own && Object.keys(mine).some((pk) => !(ownRm[pk] >= mine[pk]))) g.needsShare = true;
+    list.forEach((m) => add(all, rmOf(m)));
+    add(all, mine);
+    return all;
+  }
+
   // Alle Gruppen abfragen. Pro Gruppe: Mitglieder-Cache, Relay-Stand und mein
   // eigenes Event darin (own). Eine nicht erreichbare Gruppe stört die anderen nicht.
   async function fetchGroups(G) {
@@ -2449,11 +2481,15 @@
       const { g, r, err } = x;
       if (err) { g.loadError = err; continue; }
       g.loadError = '';
-      const cache = {};
-      r.members.forEach((m) => { cache[m.pubkey] = { name: m.data.name, p: m.data.p, created_at: m.created_at }; });
-      g.members = cache;
-      g.lastLoad = { answered: r.answered, total: r.total, at: Date.now(), count: r.members.length };
       x.own = g.mePk ? r.members.find((m) => m.pubkey === g.mePk) || null : null;
+      const removed = removedIn(g, r.members, x.own);
+      const cache = {};
+      r.members.forEach((m) => {
+        if (m.pubkey !== g.mePk && removed[m.pubkey] >= m.created_at) return;   // gelöscht und seitdem nicht geändert
+        cache[m.pubkey] = { name: m.data.name, p: m.data.p, created_at: m.created_at };
+      });
+      g.members = cache;
+      g.lastLoad = { answered: r.answered, total: r.total, at: Date.now(), count: Object.keys(cache).length };
       // Was steht dort von mir? Fehlt mein Plan (z. B. Relay hat ihn verworfen), wird er neu geteilt.
       if (x.own) { try { g.sharedKey = selKey(x.own.data.p ? await decodeP(x.own.data.p) : {}); } catch (e) { g.sharedKey = null; } }
       else if (g.name && g.meSk && r.answered) g.sharedKey = null;
@@ -2513,7 +2549,7 @@
         for (const [pk, m] of Object.entries(g.members || {})) {
           if (pk === g.mePk) continue;
           if (!old[pk]) changes.push(L(`${m.name} ist beigetreten${where}`, `${m.name} joined${where}`));
-          else if (m.created_at > old[pk].created_at) changes.push(L(`${m.name} hat den Plan aktualisiert${where}`, `${m.name} updated their plan${where}`));
+          else if (m.created_at > old[pk].created_at && (m.p !== old[pk].p || m.name !== old[pk].name)) changes.push(L(`${m.name} hat den Plan aktualisiert${where}`, `${m.name} updated their plan${where}`));
         }
         if (Object.keys(old).some((pk) => !(g.members || {})[pk])) gone = true;
       }
@@ -2563,11 +2599,13 @@
     const failed = [];
     let newest = 0;
     await Promise.all(todo.map(async ({ g }) => {
+      const rmSent = JSON.stringify(g.rm || {});
       try {
-        // NUR der eigene Plan: Name in dieser Gruppe + eigene Auswahl
-        const pr = await G.publish(g.skHex, g.meSk, { v: 2, name: g.name, p, savedAt }, floor);
+        // NUR der eigene Plan: Name in dieser Gruppe + eigene Auswahl (+ gelöschte Mitglieder dieser Gruppe)
+        const pr = await G.publish(g.skHex, g.meSk, Object.assign({ v: 2, name: g.name, p, savedAt }, Object.keys(g.rm || {}).length ? { rm: g.rm } : null), floor);
         if (!pr.ok) throw new Error(L('Kein Relay hat das Speichern bestätigt', 'No relay confirmed the save'));
-        g.sharedKey = key; g.needsShare = false; g.saveError = '';
+        g.sharedKey = key; g.saveError = '';
+        g.needsShare = JSON.stringify(g.rm || {}) !== rmSent;   // inzwischen noch jemand gelöscht?
         g.lastSave = { ok: pr.ok, total: pr.total, created_at: pr.created_at, errors: pr.errors };
         g.members = Object.assign({}, g.members, { [g.mePk]: { name: g.name, p, created_at: pr.created_at } });
         newest = Math.max(newest, pr.created_at);
@@ -2732,6 +2770,48 @@
     if (route.view === 'gruppe' && !hasGroup()) go({ view: 'mein' }); else render();
     toast(L(`„${gLabel(g)}“ verlassen`, `Left “${gLabel(g)}”`));
   }
+  const memberLine = (m) => {
+    const n = Object.keys(m.sel).length;
+    return `${n} Talk${n === 1 ? '' : 's'} · ${L('Stand', 'as of')} ${fStamp.format(m.created_at * 1000)}`;
+  };
+  // Welches Mitglied? Älteste Pläne zuerst, das sind meist die Dubletten.
+  async function pickMember(g) {
+    if (!g) return;
+    const list = Object.entries(members).filter(([, m]) => m.gid === g.id).sort((a, b) => a[1].created_at - b[1].created_at);
+    if (!list.length) { toast(L('Außer dir ist niemand in dieser Gruppe', 'Nobody but you is in this group')); return; }
+    const pk = await askChoice(L(`Mitglied aus „${gLabel(g)}“ löschen`, `Delete a member from “${gLabel(g)}”`),
+      `<p>${L('Wen möchtest du löschen? Der älteste Stand steht oben.', 'Who do you want to delete? The oldest plan is at the top.')}</p>`,
+      list.map(([id, m]) => ({ id, label: `${m.name} · ${memberLine(m)}` })).concat([{ id: null, label: L('Abbrechen', 'Cancel') }]));
+    if (pk) await removeMember(pk);
+  }
+  async function removeMember(pk) {
+    const m = members[pk], g = m && gById(m.gid);
+    if (!g) return;
+    const same = g.name === m.name || Object.entries(members).some(([k, x]) => k !== pk && x.gid === g.id && x.name === m.name);
+    lastDialogValue = '';
+    const c = await askChoice(L(`„${m.name}“ löschen?`, `Delete “${m.name}”?`), `
+      <p><b>${esc(m.name)}</b> · ${esc(memberLine(m))}<br>${L('Gruppe', 'Group')}: ${esc(gLabel(g))}</p>
+      <p class="mt-2">${L('Der Plan verschwindet <b>für alle in der Gruppe</b>. Benutzt die Person ihn noch, taucht sie wieder auf, sobald sie etwas ändert.', 'The plan disappears <b>for everyone in the group</b>. If the person still uses it, they show up again as soon as they change something.')}</p>
+      ${same ? `<p class="mt-2">${L('Diesen Namen gibt es in der Gruppe mehrfach. Prüfe am Stand, ob du den alten Eintrag löschst.', 'This name exists more than once in the group. Check the date to make sure you delete the old entry.')}</p>` : ''}
+      <label class="mt-3 block text-xs font-medium text-slate-600 dark:text-slate-300">${L('Zum Bestätigen <b>delete</b> eingeben', 'Type <b>delete</b> to confirm')}
+        <input data-dlg-input class="${inputCls} mt-1" placeholder="delete" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">
+      </label>`,
+      [{ id: 'delete', label: L('Löschen', 'Delete'), danger: true }, { id: null, label: L('Abbrechen', 'Cancel') }]);
+    if (c !== 'delete') return;
+    if ((lastDialogValue || '').trim().toLowerCase() !== 'delete') { toast(L('Nicht gelöscht – bitte genau „delete“ eingeben', 'Not deleted – please type exactly “delete”'), 'warn'); return; }
+    // Die Löschung reist im eigenen Event mit, dafür braucht man dort Schlüssel und Namen
+    if (!(await ensureIdentity(g))) return;
+    const now_ = members[pk] || m;   // Stand kann sich bei offenem Dialog geändert haben
+    g.rm = Object.assign({}, g.rm, { [pk]: now_.created_at });
+    g.needsShare = true;
+    if (g.members) delete g.members[pk];
+    gpOpen.delete(pk); gpAll.delete(pk);
+    saveGroups(); await setMembers(); render();
+    clearTimeout(autoTimer);
+    await autoSave();
+    if (g.needsShare) toast(L(`„${m.name}“ ist hier gelöscht. Die anderen sehen das nach dem nächsten Abgleich.`, `“${m.name}” is deleted here. The others will see it after the next sync.`), 'warn');
+    else toast(L(`„${m.name}“ gelöscht`, `Deleted “${m.name}”`));
+  }
   function groupStatus(g) {
     if (!g) return '';
     const parts = [];
@@ -2796,6 +2876,7 @@
           <button type="button" data-action="group-invite" data-gid="${esc(g.id)}" class="${sideItem}">${icon('share', 'size-4')}${L('Einladen', 'Invite')}</button>
           <button type="button" data-action="group-rename" data-gid="${esc(g.id)}" class="${sideItem}">${icon('edit', 'size-4')}${L('Eigenen Namen ändern', 'Change your name')}</button>
           <button type="button" data-action="group-label" data-gid="${esc(g.id)}" class="${sideItem}">${icon('edit', 'size-4')}${L('Gruppe umbenennen', 'Rename group')}</button>
+          ${Object.values(members).some((m) => m.gid === g.id) ? `<button type="button" data-action="group-remove" data-gid="${esc(g.id)}" class="${sideItem}">${icon('trash', 'size-4')}${L('Mitglied löschen', 'Delete a member')}</button>` : ''}
           <button type="button" data-action="group-leave" data-gid="${esc(g.id)}" class="${sideItem}">${icon('door', 'size-4')}${L('Gruppe verlassen', 'Leave group')}</button>
         </div>
       </details>`;
@@ -2950,7 +3031,8 @@
           <span class="order-3 col-span-2 min-w-0 text-sm leading-snug sm:order-2 sm:col-span-1">${line}</span>
         </button>
         ${open ? `<div class="mb-1 mt-1 space-y-0.5 border-l-2 pl-2" style="border-color:${memberColor(p.pk)}">
-          <div class="px-2 text-[11px] font-semibold uppercase tracking-wider ${muted}">${L('Danach', 'After that')}</div>${more}</div>` : ''}
+          <div class="px-2 text-[11px] font-semibold uppercase tracking-wider ${muted}">${L('Danach', 'After that')}</div>${more}
+          ${p.me ? '' : `<div class="no-print pt-1"><button type="button" data-action="gp-remove" data-pk="${esc(p.pk)}" class="inline-flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-xs font-medium text-red-600 hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-500/10">${icon('trash', 'size-3.5')}${L('Aus der Gruppe löschen', 'Delete from the group')}</button></div>`}</div>` : ''}
       </li>`;
     }).join('');
 
@@ -3162,6 +3244,7 @@
         <li><b>Several groups</b>, e.g. friends and your hackspace: just create or join more groups. Each group has its own row in the menu with a status dot; tap it for invite, change name, rename and leave.</li>
         <li>Each group gets <b>only your own plan</b>. What you see in one group never ends up in another. You have a separate key per group, so the groups cannot tell that you are elsewhere too.</li>
         <li>In the group plan, pick the group or <b>All</b> at the top.</li>
+        <li><b>Duplicates</b>, e.g. after rejoining: tap the person in the group plan and choose <b>Delete from the group</b>, or use <b>Delete a member</b> in the menu. The entry disappears for everyone; if the person changes their plan again, they are back.</li>
       </ul>`],
     ['handy', 'phone', 'Continue on your phone', `
       <p>Planning on the laptop and want the same plan on your phone? In the menu under “Group”, tap <b>“To phone”</b> (or “For me – to my phone” under “Share link”) and scan the <b>QR code</b> with your phone.</p>
@@ -3237,6 +3320,7 @@
           <li><b>Mehrere Gruppen</b>, z. B. Freunde und Hackspace: Einfach weitere Gruppen erstellen oder beitreten. Jede Gruppe hat links eine eigene Zeile mit Status-Punkt; antippen zeigt Einladen, Namen ändern, Umbenennen und Verlassen.</li>
           <li>In jede Gruppe geht <b>nur dein eigener Plan</b>. Was du in einer Gruppe siehst, landet nie in einer anderen. Du hast pro Gruppe einen eigenen Schlüssel, die Gruppen können also nicht erkennen, dass du auch woanders bist.</li>
           <li>Im Gesamtplan wählst du oben die Gruppe oder <b>Alle</b>.</li>
+          <li><b>Dubletten</b>, z. B. nach erneutem Beitritt: Im Gesamtplan die Person antippen und <b>Aus der Gruppe löschen</b> wählen, oder im Menü <b>Mitglied löschen</b>. Der Eintrag verschwindet für alle; ändert die Person ihren Plan wieder, ist sie zurück.</li>
         </ul>`],
       ['handy', 'phone', 'Auf dem Handy weiterplanen', `
         <p>Du planst am Laptop und willst denselben Plan auf dem Smartphone? Tippe links unter „Gruppe“ auf <b>„Aufs Handy“</b> (oder bei „Link teilen“ auf „Für mich – aufs Handy“) und scanne den <b>QR-Code</b> mit dem Handy.</p>
@@ -3364,6 +3448,8 @@
     'group-load': () => { actions['close-menu'](); runGroup('load', () => loadAll(false)); },
     'group-invite': async (t) => { actions['close-menu'](); showInvite(gById(t.dataset.gid) || (t.dataset.gid ? null : await pickGroup(L('Einladen', 'Invite')))); },
     'group-leave': (t) => { actions['close-menu'](); leaveGroup(gById(t.dataset.gid)); },
+    'group-remove': (t) => { actions['close-menu'](); pickMember(gById(t.dataset.gid)); },
+    'gp-remove': (t) => removeMember(t.dataset.pk),
     'side-cal': () => { sideCalOpen = !sideCalOpen; renderSidebar(); },
     'group-rename': (t) => { actions['close-menu'](); renameMe(gById(t.dataset.gid)); },
     'group-label': (t) => { actions['close-menu'](); renameGroup(gById(t.dataset.gid)); },
