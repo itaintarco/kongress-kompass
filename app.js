@@ -590,13 +590,19 @@
     const l = clamp(Number.isFinite(s.l) ? s.l : e.dur, a, e.dur);
     return { from: e.start + a * MIN, to: e.start + l * MIN, a, l, partial: a > 0 || l < e.dur };
   }
+  // Über mehrere Tage (z. B. ein Online-Wettbewerb): läuft nebenher. Zählt nicht als
+  // Zeit im Saal und nicht als Überschneidung – außer man trägt eine kürzere Zeit ein.
+  const LONG_MS = 12 * 60 * MIN;
+  const isLong = (w) => w.to - w.from > LONG_MS;
+  // Endzeit, bei mehrtägigen Events mit Wochentag
+  const endHm = (from, to) => (to - from > LONG_MS ? `${fWeekdayShort.format(to)} ${hm(to)}` : hm(to));
   function myEvents() {
     return Object.keys(store.sel).map((c) => data.byCode[c]).filter(Boolean)
       .sort((x, y) => win(x).from - win(y).from);
   }
   const missing = () => Object.keys(store.sel).filter((c) => !data.byCode[c]);
   function conflictMap() {
-    const list = myEvents();
+    const list = myEvents().filter((e) => !isLong(win(e)));
     const map = {};
     for (let i = 0; i < list.length; i++) {
       for (let j = i + 1; j < list.length; j++) {
@@ -881,14 +887,15 @@
     };
     $('#bottomnav').innerHTML = item('kalender', L('Kalender', 'Calendar'), 'calendar') + item('liste', L('Liste', 'List'), 'list')
       + item('mein', L('Mein Plan', 'My plan'), 'star', count || '') + item('gruppe', L('Gruppe', 'Group'), 'users', hasGroup() ? Object.keys(members).length + 1 : '')
-      + item('vortragende', L('Personen', 'People'), 'mic');
+      + item('karte', L('Karte', 'Map'), 'map') + item('vortragende', L('Personen', 'People'), 'mic');
   }
 
   // ---------------------------------------------------------------- Jetzt / Als Nächstes
   function nowStatus() {
     const t = now();
     const list = myEvents();
-    const current = list.filter((e) => { const w = win(e); return t >= w.from && t < w.to; });
+    const current = list.filter((e) => { const w = win(e); return t >= w.from && t < w.to; })
+      .sort((a, b) => isLong(win(a)) - isLong(win(b)));   // mehrtägige zuletzt
     const next = list.find((e) => win(e).from > t);
     return { t, current, next };
   }
@@ -914,7 +921,7 @@
     current.forEach((e) => {
       const w = win(e);
       parts.push(box('<span class="relative flex size-2"><span class="absolute inline-flex size-full animate-ping rounded-full bg-red-500 opacity-75"></span><span class="relative inline-flex size-2 rounded-full bg-red-500"></span></span>' + L('Jetzt', 'Now'), e,
-        L(`${roomLabel(e.room)} · gehen um ${hm(w.to)} (noch ${Math.max(1, Math.round((w.to - t) / MIN))} min)`, `${roomLabel(e.room)} · leave at ${hm(w.to)} (${Math.max(1, Math.round((w.to - t) / MIN))} min left)`), 'text-red-500'));
+        L(`${roomLabel(e.room)} · ${isLong(w) ? `bis ${endHm(w.from, w.to)}` : `gehen um ${hm(w.to)} (noch ${Math.max(1, Math.round((w.to - t) / MIN))} min)`}`, `${roomLabel(e.room)} · ${isLong(w) ? `until ${endHm(w.from, w.to)}` : `leave at ${hm(w.to)} (${Math.max(1, Math.round((w.to - t) / MIN))} min left)`}`), 'text-red-500'));
     });
     if (next) {
       const w = win(next);
@@ -979,7 +986,12 @@
     // Kopfzeile mit Räumen
     cells.push(`<div class="sticky top-0 left-0 z-40 border-b border-slate-200 bg-white dark:border-ink-800 dark:bg-ink-950" style="grid-row:1;grid-column:1"></div>`);
     rooms.forEach((r) => {
-      cells.push(`<div class="sticky top-0 z-30 flex flex-col items-center justify-center border-b border-slate-200 bg-white/95 px-1 text-center backdrop-blur dark:border-ink-800 dark:bg-ink-950/95" style="grid-row:1;grid-column:${roomCol[r.name]}${r.name === LOOSE ? ` / span ${nLanes}` : ''}">
+      if (r.name === LOOSE) {   // mehrere Spuren breit: Überschrift scrollt seitlich mit
+        cells.push(`<div class="sticky top-0 z-30 flex items-center border-b border-slate-200 bg-white/95 backdrop-blur dark:border-ink-800 dark:bg-ink-950/95" style="grid-row:1;grid-column:${roomCol[r.name]} / span ${nLanes}">
+          <span class="sticky left-[3.25rem] block w-(--cal-col) truncate px-1 text-center text-sm font-semibold">${esc(r.label)}</span></div>`);
+        return;
+      }
+      cells.push(`<div class="sticky top-0 z-30 flex flex-col items-center justify-center border-b border-slate-200 bg-white/95 px-1 text-center backdrop-blur dark:border-ink-800 dark:bg-ink-950/95" style="grid-row:1;grid-column:${roomCol[r.name]}">
         <span class="w-full truncate text-sm font-semibold">${esc(r.label || r.name)}</span>
         ${r.hall ? `<span class="w-full truncate text-[11px] text-slate-500 dark:text-slate-400">${esc(r.hall)}</span>` : ''}</div>`);
     });
@@ -1330,7 +1342,7 @@
     const miss = missing();
     const conflicts = conflictMap();
     const t = now();
-    const totalMin = list.reduce((s, e) => { const w = win(e); return s + (w.to - w.from) / MIN; }, 0);
+    const totalMin = list.reduce((s, e) => { const w = win(e); return isLong(w) ? s : s + (w.to - w.from) / MIN; }, 0);
     const nConf = Object.keys(conflicts).length;
 
     const stat = (value, label, cls = '') => `
@@ -1340,9 +1352,12 @@
       </div>`;
 
     const daySections = data.days.map((d) => {
-      const items = list.filter((e) => e.day === d.index);
-      if (!items.length) return '';
-      const rows = [];
+      const ofDay = list.filter((e) => e.day === d.index);
+      if (!ofDay.length) return '';
+      // Mehrtägige zuerst und ohne Pausen/Wege: Sie laufen neben den Talks her
+      const long = ofDay.filter((e) => isLong(win(e)));
+      const items = ofDay.filter((e) => !isLong(win(e)));
+      const rows = long.map((e) => agendaItem(e, win(e), null, t));
       items.forEach((e, i) => {
         const w = win(e);
         if (i > 0) {
@@ -1373,12 +1388,12 @@
         }
         rows.push(agendaItem(e, w, conflicts[e.guid], t));
       });
-      const first = win(items[0]).from, last = win(items[items.length - 1]).to;
+      const span = items.length ? `${hm(win(items[0]).from)}–${hm(Math.max(...items.map((e) => win(e).to)))}` : `${hm(win(long[0]).from)}–${endHm(win(long[0]).from, win(long[0]).to)}`;
       return `
         <section class="mt-6">
           <div class="mb-2 flex items-baseline gap-2">
             <h2 class="text-lg font-bold">${esc(d.label)}</h2>
-            <span class="text-sm text-slate-500 dark:text-slate-400">${L('Tag', 'Day')} ${d.index} · ${items.length} Talk${items.length > 1 ? 's' : ''} · ${hm(first)}–${hm(last)}</span>
+            <span class="text-sm text-slate-500 dark:text-slate-400">${L('Tag', 'Day')} ${d.index} · ${ofDay.length} Talk${ofDay.length > 1 ? 's' : ''} · ${span}</span>
           </div>
           <ol class="relative space-y-1.5">${rows.join('')}</ol>
         </section>`;
@@ -1445,7 +1460,7 @@
         ${list.length ? `<div class="mt-4 grid grid-cols-3 gap-2">
           ${stat(list.length, 'Talks')}
           ${stat(durLabel(Math.round(totalMin)), L('im Saal', 'in the hall'))}
-          ${stat(nConf, nConf === 1 ? L('Überschneidung', 'overlap') : L('Überschneidungen', 'overlaps'), nConf ? 'text-red-600 dark:text-red-400' : '')}
+          ${stat(nConf, nConf === 1 ? L('Überschneidung', 'overlap') : L('Überschnei&shy;dungen', 'overlaps'), nConf ? 'text-red-600 dark:text-red-400' : '')}
         </div>
         <a href="${hashFor({ view: 'statistik' })}" class="no-print mt-2 inline-flex items-center gap-1.5 text-sm font-medium text-orange-600 underline underline-offset-2 dark:text-orange-400">${icon('chart', 'size-4')}${L('Mehr Statistik', 'More statistics')}</a>` : ''}
         ${list.length ? `<div class="mt-3">${renderNowCard(false)}</div>` : ''}
@@ -1471,7 +1486,7 @@
             <div class="text-[10px] font-semibold uppercase tracking-wide text-emerald-600 dark:text-emerald-400">${L('komme', 'arrive')}</div>
             <div class="font-bold">${hm(w.from)}</div>
             <div class="mt-1.5 text-[10px] font-semibold uppercase tracking-wide text-rose-600 dark:text-rose-400">${L('gehe', 'leave')}</div>
-            <div class="font-bold">${hm(w.to)}</div>
+            <div class="font-bold">${endHm(w.from, w.to)}</div>
           </div>
           <div class="w-1 shrink-0 rounded-full" style="background:${e.color}"></div>
           <div class="min-w-0 flex-1">
@@ -1482,7 +1497,7 @@
             <h3 class="mt-0.5 font-semibold leading-snug text-pretty">${esc(e.title)}</h3>
             ${e.persons.length ? `<p class="text-sm text-slate-600 dark:text-slate-400">${speakersLine(e)}</p>` : ''}
             <div class="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-500 dark:text-slate-400">
-              <span>Talk ${hm(e.start)}–${hm(e.end)}</span>
+              <span>Talk ${hm(e.start)}–${endHm(e.start, e.end)}</span>${isLong(w) ? `<span>${L('mehrtägig, zählt nicht als Zeit im Saal', 'several days, not counted as time in the hall')}</span>` : ''}
               ${w.partial ? `<span class="font-medium text-orange-600 dark:text-orange-400">${L(`nur ${durLabel(Math.round((w.to - w.from) / MIN))} von ${durLabel(e.dur)}`, `only ${durLabel(Math.round((w.to - w.from) / MIN))} of ${durLabel(e.dur)}`)}</span>` : ''}
               ${trackPill(e)}
               ${conf ? `<span class="inline-flex items-center gap-1 font-semibold text-red-600 dark:text-red-400">${icon('alert', 'size-3.5')}${L('überschneidet', 'overlaps')}: ${conf.map((c) => esc(c.title)).join(', ')}</span>` : ''}
@@ -1717,7 +1732,9 @@
 
   // Zahlen zu einer Auswahl. until = Zeitpunkt, nach dem nichts mehr zählt.
   function planStats(until = Infinity) {
-    const items = myEvents().map((e) => { const w = win(e); return { e, from: w.from, to: Math.min(w.to, until) }; })
+    const mine = myEvents();
+    const nLong = mine.filter((e) => isLong(win(e))).length;
+    const items = mine.filter((e) => !isLong(win(e))).map((e) => { const w = win(e); return { e, from: w.from, to: Math.min(w.to, until) }; })
       .filter((x) => x.to > x.from);
     const mins = (x) => (x.to - x.from) / MIN;
     const sum = (key) => {
@@ -1761,7 +1778,7 @@
       return r;
     }).sort((a, b) => b.n - a.n || b.min - a.min || a.name.localeCompare(b.name, LANG));
     return {
-      n: items.length, total, overlap: total - real, longest, walk, buddies,
+      n: items.length, nLong, total, overlap: total - real, longest, walk, buddies,
       tracks: sum(statCategory), rooms: sum((e) => e.open ? '' : e.room), days: sum((e) => e.day), langs: sum((e) => langLabel(e.language)),
     };
   }
@@ -1846,6 +1863,7 @@
         </div>
         <p class="mt-4 text-xs ${muted}">${L('Gezählt wird nach deinen Komme- und Gehe-Zeiten. Überschneiden sich Talks, zählt jeder für sich. Wegzeiten sind geschätzt.', 'Counted using your arrive and leave times. If talks overlap, each one counts in full. Walking times are estimates.')}</p>`;
     }
+    if (s.nLong) body += `<p class="mt-2 text-xs ${muted}">${L(`${s.nLong === 1 ? 'Ein mehrtägiges Event ist' : `${s.nLong} mehrtägige Events sind`} nicht mitgezählt.`, `${s.nLong === 1 ? 'One event lasting several days is' : `${s.nLong} events lasting several days are`} not counted.`)}</p>`;
     const chip = (past, label) => `<button type="button" data-action="stat-range" data-past="${past ? 1 : ''}" aria-pressed="${statPast === past}" class="rounded-full border px-3 py-1 text-sm font-medium transition-colors ${statPast === past
       ? 'border-orange-500 bg-orange-500 text-white' : 'border-slate-200 hover:bg-slate-100 dark:border-ink-700 dark:hover:bg-ink-800'}">${label}</button>`;
     $('#view').innerHTML = `
@@ -1927,7 +1945,7 @@
           <div class="h-1.5 shrink-0" style="background:${e.color}"></div>
           <div class="flex items-start gap-3 border-b border-slate-200 px-4 py-3 sm:px-6 dark:border-ink-800">
             <div class="min-w-0 flex-1">
-              <div class="text-sm text-slate-500 dark:text-slate-400">${esc(day?.label || '')} · <span class="font-semibold text-slate-800 tabular-nums dark:text-slate-200">${hm(e.start)}–${hm(e.end)}</span> · ${durLabel(e.dur)}</div>
+              <div class="text-sm text-slate-500 dark:text-slate-400">${esc(day?.label || '')} · <span class="font-semibold text-slate-800 tabular-nums dark:text-slate-200">${hm(e.start)}–${endHm(e.start, e.end)}</span> · ${durLabel(e.dur)}</div>
               <h2 class="mt-0.5 text-xl leading-snug font-bold text-pretty">${esc(e.title)}</h2>
               ${e.subtitle ? `<p class="mt-0.5 text-slate-600 dark:text-slate-400">${esc(e.subtitle)}</p>` : ''}
             </div>
@@ -1947,7 +1965,7 @@
                 ${toggleButton(e, 'lg')}
                 <div class="min-w-0 flex-1">
                   <div class="font-semibold">${sel ? L('In meinem Fahrplan', 'In my schedule') : L('Nicht in meinem Fahrplan', 'Not in my schedule')}</div>
-                  <div class="text-sm text-slate-600 dark:text-slate-400">${sel ? L(`Ich komme ${hm(w.from)} und gehe ${hm(w.to)}`, `I arrive ${hm(w.from)} and leave ${hm(w.to)}`) : L('Tippe auf +, um den Talk zu übernehmen.', 'Tap + to add this talk.')}</div>
+                  <div class="text-sm text-slate-600 dark:text-slate-400">${sel ? L(`Ich komme ${hm(w.from)} und gehe ${endHm(w.from, w.to)}`, `I arrive ${hm(w.from)} and leave ${endHm(w.from, w.to)}`) : L('Tippe auf +, um den Talk zu übernehmen.', 'Tap + to add this talk.')}</div>
                 </div>
               </div>
               ${sel ? `
@@ -2858,13 +2876,14 @@
     // Wer ist gerade wo / als Nächstes wo?
     const where = shown.map((p) => {
       const list = evOf(p);
-      const cur = list.find((x) => t >= x.w.from && t < x.w.to);
+      const running = list.filter((x) => t >= x.w.from && t < x.w.to);
+      const cur = running.find((x) => !isLong(x.w)) || running[0];   // mehrtägige nur, wenn sonst nichts läuft
       const next = list.find((x) => x.w.from > t);
       // Kopf: Wann + Raum, darunter der Titel (einzeilig). Auf dem Handy steht die
       // Statistik neben dem Namen, ab sm rechts in derselben Zeile.
       const muted = 'text-slate-500 dark:text-slate-400';
       const line = cur
-        ? `<span class="font-semibold text-red-600 dark:text-red-400">${L('jetzt', 'now')}</span> · <strong>${esc(cur.e.room)}</strong> <span class="${muted}">${L('bis', 'until')} ${hm(cur.w.to)}</span>
+        ? `<span class="font-semibold text-red-600 dark:text-red-400">${L('jetzt', 'now')}</span> · <strong>${esc(cur.e.room)}</strong> <span class="${muted}">${L('bis', 'until')} ${endHm(cur.w.from, cur.w.to)}</span>
            <span class="block truncate">${esc(cur.e.title)}</span>`
         : next ? `<span class="font-semibold tabular-nums">${hm(next.w.from)}</span> <span class="${muted}">${esc(relLabel(next.w.from - t))}</span> · <strong>${esc(next.e.room)}</strong>
            <span class="block truncate">${esc(next.e.title)}</span>`
