@@ -22,7 +22,7 @@
        APP_VERSION: bei jedem Upload erhöhen (auch unten bei ?v=…). Die Startseite
        wird nie gecacht, deshalb holen Browser und CDN dann sofort die neuen Dateien. -->
   <script data-cfasync="false">
-    window.APP_VERSION = '71';
+    window.APP_VERSION = '72';
     (function () {
       var theme = 'system';
       try {
@@ -84,7 +84,13 @@
     :root { --top-h: calc(3.5rem + env(safe-area-inset-top)); }
     @media (max-width: 1023.98px) {
       .below-top { top: var(--top-h) !important; }
-      #topbar { position: relative; z-index: 95; }
+      /* Fest verankert, volle Breite, deckend: Sonst legt iOS ab 26 in der installierten
+         App einen Unschärfe-Streifen über den oberen Rand (Liquid Glass). WebKit sucht
+         dafür oben in der Mitte, 4px tief, nach einem fixed/sticky-Element. Kein
+         backdrop-filter und keine durchsichtige Farbe hier verwenden.
+         Siehe https://github.com/rexdotsh/ios-pwa-top-blur */
+      #topbar { position: fixed; top: 0; left: 0; right: 0; z-index: 95; }
+      .shell-col { padding-top: var(--top-h); }
       body:has(#dialog-root > *) #topbar, body:has(#modal-root > *) #topbar { pointer-events: none; }
       #sidebar { padding-top: 0 !important; }
       .sheet-max { max-height: calc(100vh - 3.5rem - .5rem); max-height: calc(100dvh - var(--top-h) - .5rem) !important; }
@@ -121,6 +127,7 @@
     .dark input[type="time"]::-webkit-calendar-picker-indicator { filter: invert(1); }
     @media print {
       #sidebar, #topbar, #bottomnav, .no-print { display: none !important; }
+      .shell-col { padding-top: 0 !important; }
       #main { overflow: visible !important; }
     }
   </style>
@@ -137,7 +144,7 @@
       class="below-top fixed inset-y-0 left-0 z-[70] flex w-72 -translate-x-full flex-col border-r border-slate-200 bg-slate-50 transition-transform duration-200 dark:border-ink-800 dark:bg-ink-900 lg:static lg:z-auto lg:w-64 lg:translate-x-0">
     </aside>
 
-    <div class="flex min-w-0 flex-1 flex-col">
+    <div class="shell-col flex min-w-0 flex-1 flex-col">
       <!-- Kopfzeile Mobil -->
       <header id="topbar"
         class="flex h-14 shrink-0 items-center gap-2 border-b border-slate-200 bg-white px-3 dark:border-ink-800 dark:bg-ink-950 lg:hidden">
@@ -161,11 +168,11 @@
   <input type="file" id="import-file" accept="application/json,.json" class="hidden">
 
   <!-- Mitgelieferte Kopie des Fahrplans (wird live aktualisiert, wenn online) -->
-  <script data-cfasync="false" src="data/schedule.js?v=71" defer></script>
+  <script data-cfasync="false" src="data/schedule.js?v=72" defer></script>
   <!-- Gelände: Hallen, Räume und Wege für die Karte -->
-  <script data-cfasync="false" src="data/venue.js?v=71" defer></script>
-  <script data-cfasync="false" src="app.js?v=71" defer></script>
+  <script data-cfasync="false" src="data/venue.js?v=72" defer></script>
+  <script data-cfasync="false" src="app.js?v=72" defer></script>
   <!-- Gruppen-Sync über Nostr (lädt nostr-tools erst bei Bedarf) -->
-  <script data-cfasync="false" type="module" src="group.js?v=71"></script>
+  <script data-cfasync="false" type="module" src="group.js?v=72"></script>
 </body>
 </html>
