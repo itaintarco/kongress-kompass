@@ -208,7 +208,7 @@ Triggers: `visibilitychange` (at most every 2 min), `online`, 8 s after start, e
 
 ### Release
 
-1. In `index.html`, set `window.APP_VERSION` **and** all four `?v=` (`data/schedule.js`, `data/venue.js`, `app.js`, `group.js`) to the same new number (currently `63`).
+1. In `index.html`, set `window.APP_VERSION` **and** all four `?v=` (`data/schedule.js`, `data/venue.js`, `app.js`, `group.js`) to the same new number (currently `71`).
 2. GitHub Pages: push. Own web server: run `./build.sh` and upload the contents of `build/` (only the files the site needs; the script stops if the version numbers do not match).
 
 New file names → no stale browser or CDN cache; `sw.js?v=N` registers again.

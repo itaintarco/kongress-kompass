@@ -822,9 +822,9 @@
           ${days && sideCalOpen ? `<div class="ml-[1.4rem] space-y-0.5 border-l border-slate-200 pl-2 dark:border-ink-800">${days}</div>` : ''}
           ${navItem('liste', L('Programm-Liste', 'Programme list'), 'list')}
           ${navItem('mein', L('Mein Fahrplan', 'My schedule'), 'star', count || '')}
+          ${navItem('karte', L('Karte', 'Map'), 'map')}
           ${navItem('gruppe', L('Gesamtplan', 'Group plan'), 'users', hasGroup() ? Object.keys(members).length + 1 : '')}
           ${navItem('vortragende', L('Vortragende', 'Speakers'), 'mic')}
-          ${navItem('karte', L('Karte', 'Map'), 'map')}
           ${navItem('statistik', L('Statistik', 'Statistics'), 'chart')}
           ${navItem('anleitung', L('Anleitung', 'Guide'), 'help')}
         </nav>
@@ -838,6 +838,7 @@
               <button type="button" data-action="export" class="${sideItem}">${icon('download', 'size-[18px]')}${L('Export als JSON', 'Export as JSON')}</button>
               <button type="button" data-action="import" class="${sideItem}">${icon('upload', 'size-[18px]')}${L('Import aus JSON', 'Import from JSON')}</button>
               <button type="button" data-action="ics" class="${sideItem}">${icon('calendar', 'size-[18px]')}${L('In Kalender (.ics)', 'To calendar (.ics)')}</button>
+              ${data && Object.keys(store.sel).length ? `<button type="button" data-action="clear" class="${sideItem} !text-red-600 dark:!text-red-400">${icon('trash', 'size-[18px]')}${L('Alle Talks entfernen', 'Remove all talks')}</button>` : ''}
               <button type="button" data-action="reset-device" class="${sideItem} !text-red-600 dark:!text-red-400">${icon('refresh', 'size-[18px]')}${L('Gerät zurücksetzen', 'Reset device')}</button>
             </div>
           </details>
@@ -886,8 +887,9 @@
         ${badge ? `<span class="absolute top-1 left-1/2 ml-2 rounded-full bg-orange-500 px-1.5 text-[10px] font-semibold leading-4 text-white">${badge}</span>` : ''}</a>`;
     };
     $('#bottomnav').innerHTML = item('kalender', L('Kalender', 'Calendar'), 'calendar') + item('liste', L('Liste', 'List'), 'list')
-      + item('mein', L('Mein Plan', 'My plan'), 'star', count || '') + item('gruppe', L('Gruppe', 'Group'), 'users', hasGroup() ? Object.keys(members).length + 1 : '')
-      + item('karte', L('Karte', 'Map'), 'map') + item('vortragende', L('Personen', 'People'), 'mic');
+      + item('mein', L('Mein Plan', 'My plan'), 'star', count || '') + item('karte', L('Karte', 'Map'), 'map')
+      + item('gruppe', L('Gruppe', 'Group'), 'users', hasGroup() ? Object.keys(members).length + 1 : '')
+      + item('vortragende', L('Personen', 'People'), 'mic');
   }
 
   // ---------------------------------------------------------------- Jetzt / Als Nächstes
@@ -908,24 +910,26 @@
       if (t > confEnd) return '';
       return Object.keys(store.sel).length ? '' : '';
     }
+    // Raum als Link auf die Karte. Deshalb ist der Kasten kein <button>, darin wäre kein Link erlaubt
+    const place = (e) => `${icon('pin', 'mr-0.5 inline size-3.5 align-[-2px]')}${roomLink(e.room)}`;
     const box = (label, e, sub, accent) => `
-      <button type="button" data-open="${esc(e.guid)}" class="flex min-w-0 flex-1 items-stretch gap-3 rounded-xl border border-slate-200 bg-white p-3 text-left shadow-sm transition-shadow hover:shadow-md dark:border-ink-800 dark:bg-ink-900">
+      <div role="button" tabindex="0" data-open="${esc(e.guid)}" class="flex min-w-0 cursor-pointer flex-1 items-stretch gap-3 rounded-xl border border-slate-200 bg-white p-3 text-left shadow-sm transition-shadow hover:shadow-md dark:border-ink-800 dark:bg-ink-900">
         <span class="w-1.5 shrink-0 rounded-full" style="background:${e.color}"></span>
         <span class="min-w-0 flex-1">
           <span class="flex items-center gap-2 text-xs font-semibold uppercase tracking-wide ${accent}">${label}</span>
           <span class="mt-0.5 block truncate font-semibold">${esc(e.title)}</span>
-          <span class="mt-0.5 block truncate text-sm text-slate-600 dark:text-slate-400">${sub}</span>
+          <span class="mt-0.5 block text-sm text-slate-600 dark:text-slate-400">${sub}</span>
         </span>
-      </button>`;
+      </div>`;
     const parts = [];
     current.forEach((e) => {
       const w = win(e);
       parts.push(box('<span class="relative flex size-2"><span class="absolute inline-flex size-full animate-ping rounded-full bg-red-500 opacity-75"></span><span class="relative inline-flex size-2 rounded-full bg-red-500"></span></span>' + L('Jetzt', 'Now'), e,
-        L(`${roomLabel(e.room)} · ${isLong(w) ? `bis ${endHm(w.from, w.to)}` : `gehen um ${hm(w.to)} (noch ${Math.max(1, Math.round((w.to - t) / MIN))} min)`}`, `${roomLabel(e.room)} · ${isLong(w) ? `until ${endHm(w.from, w.to)}` : `leave at ${hm(w.to)} (${Math.max(1, Math.round((w.to - t) / MIN))} min left)`}`), 'text-red-500'));
+        L(`${place(e)} · ${isLong(w) ? `bis ${endHm(w.from, w.to)}` : `gehen um ${hm(w.to)} (noch ${Math.max(1, Math.round((w.to - t) / MIN))} min)`}`, `${place(e)} · ${isLong(w) ? `until ${endHm(w.from, w.to)}` : `leave at ${hm(w.to)} (${Math.max(1, Math.round((w.to - t) / MIN))} min left)`}`), 'text-red-500'));
     });
     if (next) {
       const w = win(next);
-      parts.push(box(L('Als Nächstes', 'Up next'), next, `${hm(w.from)} ${relLabel(w.from - t)} · ${roomLabel(next.room)}`, 'text-orange-500'));
+      parts.push(box(L('Als Nächstes', 'Up next'), next, `${hm(w.from)} ${relLabel(w.from - t)} · ${place(next)}`, 'text-orange-500'));
     }
     if (t < confStart && compact) return '';
     return `<div class="flex flex-col gap-2 sm:flex-row">${parts.join('')}</div>`;
@@ -1266,7 +1270,7 @@
          <li>Einstellungen und den gespeicherten Fahrplan</li>
        </ul>
        <p class="mt-2"><b>Nicht betroffen:</b> deine anderen Geräte${hasGroup() ? ' und die Gruppen – dein zuletzt geteilter Plan bleibt dort sichtbar' : ''}. ${hasGroup() ? 'Ohne Geräte-Link kannst du hier nicht mehr als dieselbe Person beitreten.' : ''}</p>
-       <p class="mt-2 text-xs text-slate-500 dark:text-slate-400">Tipp: Vorher „Als JSON speichern“.</p>`,
+       <p class="mt-2 text-xs text-slate-500 dark:text-slate-400">Tipp: Vorher „Export als JSON“ im Menü unter „Erweitert“.</p>`,
       `<p>Deletes <b>on this device</b>:</p>
        <ul class="mt-1 list-disc space-y-0.5 pl-5">
          <li>your selection${n ? ` (${n} talk${n === 1 ? '' : 's'})` : ''} with times and notes</li>
@@ -1274,7 +1278,7 @@
          <li>settings and the stored schedule</li>
        </ul>
        <p class="mt-2"><b>Not affected:</b> your other devices${hasGroup() ? ' and the groups – your last shared plan stays visible there' : ''}. ${hasGroup() ? 'Without a device link you cannot rejoin here as the same person.' : ''}</p>
-       <p class="mt-2 text-xs text-slate-500 dark:text-slate-400">Tip: “Save as JSON” first.</p>`)}
+       <p class="mt-2 text-xs text-slate-500 dark:text-slate-400">Tip: “Export as JSON” first, in the menu under “Advanced”.</p>`)}
        <label class="mt-3 block text-xs font-medium text-slate-600 dark:text-slate-300">${L('Zum Bestätigen <b>reset</b> eingeben', 'Type <b>reset</b> to confirm')}
          <input data-dlg-input class="${inputCls} mt-1" placeholder="reset" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">
        </label>`,
@@ -1342,14 +1346,6 @@
     const miss = missing();
     const conflicts = conflictMap();
     const t = now();
-    const totalMin = list.reduce((s, e) => { const w = win(e); return isLong(w) ? s : s + (w.to - w.from) / MIN; }, 0);
-    const nConf = Object.keys(conflicts).length;
-
-    const stat = (value, label, cls = '') => `
-      <div class="rounded-xl border border-slate-200 bg-white p-3 dark:border-ink-800 dark:bg-ink-900">
-        <div class="whitespace-nowrap text-xl font-bold tabular-nums sm:text-2xl ${cls}">${value}</div>
-        <div class="text-xs text-slate-500 dark:text-slate-400">${label}</div>
-      </div>`;
 
     const daySections = data.days.map((d) => {
       const ofDay = list.filter((e) => e.day === d.index);
@@ -1433,39 +1429,13 @@
 
     $('#view').innerHTML = `
       <div class="mx-auto max-w-3xl px-3 py-4 pb-24 sm:px-5 lg:py-6 lg:pb-10">
-        <div class="flex flex-wrap items-center gap-2">
+        <div class="flex items-center gap-2">
           <h1 class="mr-auto text-2xl font-bold">${L('Mein Fahrplan', 'My schedule')}</h1>
-          <details class="no-print relative sm:hidden" data-menu>
-            <summary class="${btnSoft} list-none p-2 [&::-webkit-details-marker]:hidden" aria-label="${L('Einstellungen: Export, Import, Teilen', 'Settings: export, import, share')}">${icon('gear', 'size-5')}</summary>
-            <div class="absolute right-0 z-40 mt-2 w-64 overflow-hidden rounded-xl border border-slate-200 bg-white py-1 shadow-xl dark:border-ink-700 dark:bg-ink-900">
-              ${[
-                ['share', 'share', L('Link teilen', 'Share link'), ''],
-                ['ics', 'calendar', L('Kalenderdatei (.ics)', 'Calendar file (.ics)'), L('Für Handy-Kalender oder Outlook', 'For phone calendar or Outlook')],
-                ['export', 'download', L('Als JSON speichern', 'Save as JSON'), L('Sicherung deines Plans', 'Backup of your plan')],
-                ['import', 'upload', L('JSON laden', 'Load JSON'), ''],
-              ].map(([a, ic, l, sub]) => `<button type="button" data-action="${a}" class="flex w-full items-center gap-3 px-4 py-2.5 text-left text-sm hover:bg-slate-50 dark:hover:bg-ink-850">${icon(ic, 'size-4 shrink-0 text-slate-500')}<span><span class="block font-medium">${l}</span>${sub ? `<span class="block text-xs text-slate-500 dark:text-slate-400">${sub}</span>` : ''}</span></button>`).join('')}
-              <div class="my-1 border-t border-slate-100 dark:border-ink-800"></div>
-              ${list.length || miss.length ? `<button type="button" data-action="clear" class="flex w-full items-center gap-3 px-4 py-2.5 text-left text-sm font-medium text-red-600 hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-500/10">${icon('trash', 'size-4 shrink-0')}<span><span class="block">${L('Alle Talks entfernen', 'Remove all talks')}</span><span class="block text-xs font-normal opacity-75">${L('Gruppe und Einstellungen bleiben', 'Group and settings stay')}</span></span></button>` : ''}
-              <button type="button" data-action="reset-device" class="flex w-full items-center gap-3 px-4 py-2.5 text-left text-sm font-medium text-red-600 hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-500/10">${icon('refresh', 'size-4 shrink-0')}<span><span class="block">${L('Gerät zurücksetzen', 'Reset device')}</span><span class="block text-xs font-normal opacity-75">${L('Alles auf diesem Gerät löschen', 'Delete everything on this device')}</span></span></button>
-            </div>
-          </details>
-          <div class="no-print hidden flex-wrap gap-1.5 sm:flex">
-            <button type="button" data-action="export" class="${btnSoft} py-1.5" title="${L('Als JSON speichern', 'Save as JSON')}">${icon('download', 'size-4')}<span>Export</span></button>
-            <button type="button" data-action="import" class="${btnSoft} py-1.5" title="${L('JSON laden', 'Load JSON')}">${icon('upload', 'size-4')}<span>Import</span></button>
-            <button type="button" data-action="ics" class="${btnSoft} py-1.5" title="${L('Kalenderdatei für Handy/Outlook', 'Calendar file for phone/Outlook')}">${icon('calendar', 'size-4')}<span>.ics</span></button>
-            <button type="button" data-action="share" class="${btnSoft} py-1.5" title="${L('Link mit deiner Auswahl', 'Link with your selection')}">${icon('share', 'size-4')}<span class="hidden sm:inline">${L('Teilen', 'Share')}</span></button>
-            ${list.length || miss.length ? `<button type="button" data-action="clear" class="${btnGhost} py-1.5 text-red-600 dark:text-red-400" title="${L('Alles entfernen', 'Remove all')}">${icon('trash', 'size-4')}</button>` : ''}
-          </div>
+          ${list.length ? `<a href="${hashFor({ view: 'statistik' })}" class="no-print inline-flex items-center gap-1.5 text-sm font-medium text-orange-600 underline underline-offset-2 dark:text-orange-400">${icon('chart', 'size-4')}${L('Statistik', 'Statistics')}</a>` : ''}
         </div>
-        ${list.length ? `<div class="mt-4 grid grid-cols-3 gap-2">
-          ${stat(list.length, 'Talks')}
-          ${stat(durLabel(Math.round(totalMin)), L('im Saal', 'in the hall'))}
-          ${stat(nConf, nConf === 1 ? L('Überschneidung', 'overlap') : L('Überschnei&shy;dungen', 'overlaps'), nConf ? 'text-red-600 dark:text-red-400' : '')}
-        </div>
-        <a href="${hashFor({ view: 'statistik' })}" class="no-print mt-2 inline-flex items-center gap-1.5 text-sm font-medium text-orange-600 underline underline-offset-2 dark:text-orange-400">${icon('chart', 'size-4')}${L('Mehr Statistik', 'More statistics')}</a>` : ''}
         ${list.length ? `<div class="mt-3">${renderNowCard(false)}</div>` : ''}
+        ${othersCard()}
         ${appWelcome()}
-        ${renderGroupCard(true)}
         ${changedBox}${missBox}
         ${list.length ? daySections : empty}
       </div>`;
@@ -1563,11 +1533,12 @@
       <text x="${bx}" y="${ty}" dy=".36em" text-anchor="middle" font-size="20" font-weight="700" class="fill-white">${hm(next.w.from)}</text>
     </g>`;
   }
+  // Kopfzeile im Kartenkasten, direkt über dem Plan
   function mapNextCard(next) {
     if (!next) return '';
     const { e, w, t, place } = next;
     const attr = place ? `data-action="map-place" data-place="${place.id}"` : `data-open="${esc(e.guid)}"`;
-    return `<button type="button" ${attr} class="flex w-full min-w-0 items-stretch gap-3 rounded-xl border border-sky-500 bg-white p-3 text-left hover:shadow-md dark:bg-ink-900">
+    return `<button type="button" ${attr} class="flex w-full min-w-0 items-stretch gap-3 border-b border-slate-200 bg-white p-3 text-left hover:bg-slate-50 dark:border-ink-800 dark:bg-ink-900 dark:hover:bg-ink-850">
       <span class="w-1.5 shrink-0 rounded-full bg-sky-500"></span>
       <span class="min-w-0 flex-1">
         <span class="block text-xs font-semibold uppercase tracking-wide text-sky-700 dark:text-sky-400">${L('Dein nächster Talk', 'Your next talk')}</span>
@@ -1624,7 +1595,7 @@
     </svg>`;
   }
 
-  function mapPanel(sel, from, way, next) {
+  function mapPanel(sel, from, way) {
     const swatch = (p) => `<span class="inline-grid h-6 min-w-6 shrink-0 place-items-center px-1 text-xs font-bold text-white ${MAP_KINDS[p.kind].bg} ${p.kind === 'sos' ? 'rounded' : 'rounded-full'}">${p.sign || '–'}</span>`;
     const card = 'rounded-xl border border-slate-200 bg-white p-4 dark:border-ink-800 dark:bg-ink-900';
     const muted = 'text-sm text-slate-600 dark:text-slate-400';
@@ -1662,7 +1633,7 @@
         ${here.length > today.length ? `<p class="mt-2 text-xs text-slate-500 dark:text-slate-400">${L(`und ${here.length - today.length} weitere`, `and ${here.length - today.length} more`)}</p>` : ''}
       </div>`;
     }
-    return `${detail}${mapNextCard(next)}
+    return `${detail}
       <div class="${card} space-y-4">${Object.entries(MAP_KINDS).map(([kind, k]) => `
         <section>
           <h2 class="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">${k.label}</h2>
@@ -1686,12 +1657,13 @@
         <h1 class="mb-4 hidden text-2xl font-bold lg:block">${L('Karte', 'Map')}</h1>
         <div class="grid grid-cols-[minmax(0,1fr)] items-start gap-4 lg:grid-cols-[minmax(0,1fr)_20rem]">
           <div class="relative overflow-hidden rounded-xl border border-slate-200 bg-slate-50 lg:sticky lg:top-4 dark:border-ink-800 dark:bg-ink-900">
-            <div class="mx-auto lg:max-w-[calc((100dvh-8rem)*.835)]">${mapSvg(sel, from, way, next)}</div>
+            ${mapNextCard(next)}
+            <div class="mx-auto ${next ? 'lg:max-w-[calc((100dvh-14rem)*.835)]' : 'lg:max-w-[calc((100dvh-8rem)*.835)]'}">${mapSvg(sel, from, way, next)}</div>
             <div class="absolute bottom-3 left-3 flex flex-col gap-1.5">
               ${zoomBtn('map-in', '+', L('Vergrößern', 'Zoom in'))}${zoomBtn('map-out', '−', L('Verkleinern', 'Zoom out'))}
             </div>
           </div>
-          <div class="space-y-4">${mapPanel(sel, from, way, next)}
+          <div class="space-y-4">${mapPanel(sel, from, way)}
             <p class="text-xs text-slate-500 dark:text-slate-400">${L(`Vereinfachte, inoffizielle Karte nach Raumplan v${VENUE.version}, nicht maßstabsgetreu. Wegzeiten sind geschätzt, Räume können sich ändern.`, `Simplified, unofficial map based on room plan v${VENUE.version}, not to scale. Walking times are estimates, rooms may change.`)}</p>
           </div>
         </div>
@@ -2895,7 +2867,7 @@
         <button type="button" data-action="group-join" ${b ? 'disabled' : ''} class="${sideItem}">${icon('download', 'size-4')}${L('Gruppe beitreten', 'Join group')}</button>
       </div>`;
   }
-  // Knöpfe der Gruppen-Karte („Mein Fahrplan“, leerer Gesamtplan)
+  // Knöpfe der Gruppen-Karte. Aktualisieren und Einladen stehen schon oben im Gesamtplan
   function groupButtons() {
     const b = groupUi.busy;
     const cls = `${btnSoft} py-1.5`;
@@ -2904,15 +2876,15 @@
         <button type="button" data-action="group-join" ${b ? 'disabled' : ''} class="${cls}">${icon('download', 'size-4')}${L('Gruppe beitreten', 'Join group')}</button>`;
     }
     return `
-      <button type="button" data-action="group-load" ${b ? 'disabled' : ''} class="${cls}">${icon('refresh', 'size-4')}${b === 'load' ? L('Lädt …', 'Loading …') : L('Aktualisieren', 'Refresh')}</button>
       ${groupDirty() && groupUi.error ? `<button type="button" data-action="group-save" ${b || groupUi.saving ? 'disabled' : ''} class="${btnGhost} py-1.5">${icon('upload', 'size-4')}${L('Jetzt teilen', 'Share now')}</button>` : ''}
-      <button type="button" data-action="group-invite" class="${cls}">${icon('share', 'size-4')}${L('Einladen', 'Invite')}</button>
       <button type="button" data-action="group-device" class="${cls}">${icon('phone', 'size-4')}${L('Aufs Handy', 'To phone')}</button>
       <button type="button" data-action="group-create" ${b ? 'disabled' : ''} class="${btnGhost} py-1.5">${icon('users', 'size-4')}${L('Neue Gruppe', 'New group')}</button>
       <button type="button" data-action="group-join" ${b ? 'disabled' : ''} class="${btnGhost} py-1.5">${icon('download', 'size-4')}${L('Beitreten', 'Join')}</button>`;
   }
-  // Gruppen-Karte. compact: in „Mein Fahrplan“ als schmale, aufklappbare Zeile
+  // Gruppen-Karte. compact: schmale, aufklappbare Zeile, sobald man in einer Gruppe ist
   let groupCardOpen = false;
+  let othersOpen = false;     // „Wo sind die anderen?“ aufgeklappt
+  let foldView = '';          // Ansicht, für die der Auf-/Zu-Zustand gilt
   function renderGroupCard(compact = false) {
     const n = Object.keys(members).length;
     const title = gs.list.length > 1 ? L(`${gs.list.length} Gruppen`, `${gs.list.length} groups`) : hasGroup() ? esc(gLabel(gs.list[0])) : '';
@@ -2932,14 +2904,11 @@
     const people = `<span class="text-xs font-normal text-slate-500 dark:text-slate-400">${n + 1} ${n ? L('Personen', 'people') : L('Person', 'person')}</span>`;
 
     if (compact) {
-      const head = hasGroup()
-        ? `<span class="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-0.5">
+      const head = `<span class="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-0.5">
              <span class="inline-flex min-w-0 items-center gap-1.5 font-semibold">${groupDot()}<span class="truncate">${title}</span></span>
              ${people}
              <span data-save-badge class="text-xs">${saveBadge()}</span>
-           </span>
-           <a href="${hashFor({ view: 'gruppe', day: route.day })}" class="shrink-0 rounded-lg px-2 py-1 text-xs font-semibold text-violet-600 hover:bg-violet-50 dark:text-violet-300 dark:hover:bg-violet-500/10">${L('Gesamtplan', 'Group plan')}</a>`
-        : `<span class="min-w-0 flex-1 font-semibold">${L('Mit einer Gruppe planen', 'Plan with a group')}</span>`;
+           </span>`;
       return `
       <details data-gcard class="no-print group/gc mt-4 rounded-xl border border-slate-200 bg-white dark:border-ink-800 dark:bg-ink-900" ${groupCardOpen ? 'open' : ''}>
         <summary class="flex cursor-pointer list-none items-center gap-2.5 px-3 py-2 text-sm [&::-webkit-details-marker]:hidden">
@@ -2969,6 +2938,77 @@
   const gpOpen = new Set();   // aufgeklappte Personen in „Wer ist wo“
   const gpAll = new Set();    // … davon mit allen weiteren Talks statt nur zwei
   let gpScope = 'all';        // welche Gruppe im Gesamtplan: 'all' oder die id einer Gruppe
+  const personEvents = (p) => Object.keys(p.sel).map((c) => data.byCode[c]).filter(Boolean)
+    .map((e) => ({ e, w: winOf(e, p.sel[e.code]) })).sort((a, b) => a.w.from - b.w.from);
+  const personChip = (p, extra = '') => `<span class="inline-flex items-center gap-1 rounded-full py-0.5 pr-2 pl-0.5 text-xs font-semibold text-white" style="background:${memberColor(p.pk)}" ${extra}><span class="grid size-5 place-items-center rounded-full bg-white/25 text-[10px]">${esc(initials(p.name))}</span>${esc(p.me ? `${p.name} (${L('du', 'you')})` : p.name)}</span>`;
+  // Eine Person: wo sie gerade ist oder als Nächstes hingeht. Antippen klappt die
+  // weiteren Talks auf. Für Gesamtplan und „Mein Fahrplan“. label: Name der Gruppe,
+  // canRemove: mit „Aus der Gruppe löschen“ (nur im Gesamtplan)
+  function personRow(p, t, label = '', canRemove = false) {
+    const list = personEvents(p);
+    const running = list.filter((x) => t >= x.w.from && t < x.w.to);
+    const cur = running.find((x) => !isLong(x.w)) || running[0];   // mehrtägige nur, wenn sonst nichts läuft
+    const next = list.find((x) => x.w.from > t);
+    // Kopf: Wann + Raum, darunter der Titel (einzeilig). Auf dem Handy steht die
+    // Statistik neben dem Namen, ab sm rechts in derselben Zeile.
+    const muted = 'text-slate-500 dark:text-slate-400';
+    const hall = (e) => { const at = roomWhere(e.room); return at ? ` <span class="${muted}">${esc(at)}</span>` : ''; };
+    const line = cur
+      ? `<span class="font-semibold text-red-600 dark:text-red-400">${L('jetzt', 'now')}</span> · <strong>${esc(cur.e.room)}</strong>${hall(cur.e)} <span class="${muted}">${L('bis', 'until')} ${endHm(cur.w.from, cur.w.to)}</span>
+         <span class="block truncate">${esc(cur.e.title)}</span>`
+      : next ? `<span class="font-semibold tabular-nums">${hm(next.w.from)}</span> <span class="${muted}">${esc(relLabel(next.w.from - t))}</span> · <strong>${esc(next.e.room)}</strong>${hall(next.e)}
+         <span class="block truncate">${esc(next.e.title)}</span>`
+        : `<span class="${muted}">${L('keine weiteren Talks geplant', 'no more talks planned')}</span>`;
+    const stats = `${label ? `${esc(label)} · ` : ''}${list.length} Talk${list.length === 1 ? '' : 's'}${!p.me && p.created_at ? ` · ${L('Stand', 'as of')} ${fStamp.format(p.created_at * 1000)}` : ''}`;
+    // Antippen klappt die weiteren Talks dieser Person auf
+    const open = gpOpen.has(p.pk);
+    const shownNow = cur || next;
+    const rest = list.filter((x) => x.w.to > t && x !== shownNow);
+    const MAX = gpAll.has(p.pk) ? Infinity : 2;   // erst nach Tipp auf „+ N weitere“ alles
+    const more = !rest.length
+      ? `<p class="px-2 py-1.5 text-sm ${muted}">${L('Danach nichts mehr geplant.', 'Nothing else planned after that.')}</p>`
+      : rest.slice(0, MAX).map((x) => {
+        const wd = data.days.find((d) => d.index === x.e.day)?.weekday || '';
+        return `<button type="button" data-open="${esc(x.e.guid)}" class="flex w-full min-w-0 items-center gap-2 rounded-lg px-2 py-1.5 text-left text-sm hover:bg-slate-100 dark:hover:bg-ink-850">
+          <span class="w-1 self-stretch rounded-full" style="background:${x.e.color}"></span>
+          <span class="w-[6.75rem] shrink-0 whitespace-nowrap text-xs tabular-nums ${muted}">${esc(wd)} <span class="font-semibold text-slate-700 dark:text-slate-200">${hm(x.w.from)}–${hm(x.w.to)}</span></span>
+          <span class="min-w-0 flex-1"><span class="block truncate font-medium">${esc(x.e.title)}</span><span class="block truncate text-xs ${muted}">${esc(x.e.room)}</span></span>
+        </button>`;
+      }).join('') + (rest.length > 2
+        ? `<button type="button" data-action="gp-more" data-pk="${esc(p.pk)}" class="px-2 pt-1 text-xs font-medium text-violet-600 underline underline-offset-2 dark:text-violet-300">${gpAll.has(p.pk) ? L('Weniger anzeigen', 'Show less') : L(`+ ${rest.length - 2} weitere`, `+ ${rest.length - 2} more`)}</button>`
+        : '');
+    return `<li class="py-1">
+      <button type="button" data-action="gp-where" data-pk="${esc(p.pk)}" aria-expanded="${open}" title="${open ? L('Zuklappen', 'Collapse') : L('Weitere Talks zeigen', 'Show more talks')}"
+        class="grid w-full grid-cols-[auto_minmax(0,1fr)] items-center gap-x-3 gap-y-1 rounded-lg py-1.5 text-left sm:grid-cols-[auto_minmax(0,1fr)_auto]">
+        <span class="order-1">${personChip(p)}</span>
+        <span class="order-2 inline-flex items-center justify-end gap-1 text-right text-xs ${muted} sm:order-3">${stats}<span class="transition-transform ${open ? 'rotate-180' : ''}">${icon('chevron', 'size-4')}</span></span>
+        <span class="order-3 col-span-2 min-w-0 text-sm leading-snug sm:order-2 sm:col-span-1">${line}</span>
+      </button>
+      ${open ? `<div class="mb-1 mt-1 space-y-0.5 border-l-2 pl-2" style="border-color:${memberColor(p.pk)}">
+        <div class="px-2 text-[11px] font-semibold uppercase tracking-wider ${muted}">${L('Danach', 'After that')}</div>${more}
+        ${p.me || !canRemove ? '' : `<div class="no-print pt-1"><button type="button" data-action="gp-remove" data-pk="${esc(p.pk)}" class="inline-flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-xs font-medium text-red-600 hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-500/10">${icon('trash', 'size-3.5')}${L('Aus der Gruppe löschen', 'Delete from the group')}</button></div>`}</div>` : ''}
+    </li>`;
+  }
+  // „Wo sind die anderen?“ in „Mein Fahrplan“: zugeklappt nur die Kürzel
+  function othersCard() {
+    const list = Object.entries(members).map(([pk, m]) => ({ pk, name: m.name, sel: m.sel, created_at: m.created_at, gid: m.gid }))
+      .sort((a, b) => a.name.localeCompare(b.name, LANG));
+    if (!list.length) return '';
+    const t = now();
+    const dots = list.slice(0, 5).map((p) => `<span class="grid size-6 place-items-center rounded-full text-[10px] font-semibold text-white ring-2 ring-white dark:ring-ink-900" style="background:${memberColor(p.pk)}" title="${esc(p.name)}">${esc(initials(p.name))}</span>`).join('');
+    return `
+      <details data-others class="no-print group/ot mt-3 rounded-xl border border-slate-200 bg-white dark:border-ink-800 dark:bg-ink-900" ${othersOpen ? 'open' : ''}>
+        <summary class="flex cursor-pointer list-none items-center gap-2.5 px-3 py-2.5 text-sm [&::-webkit-details-marker]:hidden">
+          <span class="grid size-7 shrink-0 place-items-center rounded-full bg-violet-100 text-violet-600 dark:bg-violet-500/15 dark:text-violet-300">${icon('pin', 'size-4')}</span>
+          <span class="min-w-0 flex-1 font-semibold">${L('Wo sind die anderen?', 'Where are the others?')}</span>
+          <span class="flex shrink-0 items-center -space-x-1.5">${dots}${list.length > 5 ? `<span class="pl-3 text-xs text-slate-500 dark:text-slate-400">+${list.length - 5}</span>` : ''}</span>
+          <span class="shrink-0 text-slate-400 transition-transform group-open/ot:rotate-180">${icon('chevron', 'size-4')}</span>
+        </summary>
+        <ul class="divide-y divide-slate-100 border-t border-slate-100 px-3 dark:divide-ink-850 dark:border-ink-800">${list.map((p) => personRow(p, t, gs.list.length > 1 && gById(p.gid) ? gLabel(gById(p.gid)) : '')).join('')}</ul>
+      </details>`;
+  }
+  // Auf-/Zugeklappt merken, solange man in der Ansicht bleibt (sie wird bei jedem Sync neu gezeichnet)
+  document.addEventListener('toggle', (ev) => { if (ev.target.matches && ev.target.matches('details[data-others]')) othersOpen = ev.target.open; }, true);
   function renderGroupView() {
     if (!hasGroup()) {
       $('#view').innerHTML = `<div class="mx-auto max-w-3xl px-3 py-4 pb-24 sm:px-5 lg:py-6"><h1 class="text-2xl font-bold">${L('Gesamtplan', 'Group plan')}</h1>${renderGroupCard()}</div>`;
@@ -2986,55 +3026,10 @@
     const hidden = new Set((store.settings.gpHidden || []).filter((pk) => people.some((p) => p.pk === pk)));
     const shown = people.filter((p) => !hidden.has(p.pk));
     const commonOnly = !!store.settings.gpCommon && shown.length > 1;
-    const evOf = (p) => Object.keys(p.sel).map((c) => data.byCode[c]).filter(Boolean)
-      .map((e) => ({ e, w: winOf(e, p.sel[e.code]) })).sort((a, b) => a.w.from - b.w.from);
-    const chip = (p, extra = '') => `<span class="inline-flex items-center gap-1 rounded-full py-0.5 pr-2 pl-0.5 text-xs font-semibold text-white" style="background:${memberColor(p.pk)}" ${extra}><span class="grid size-5 place-items-center rounded-full bg-white/25 text-[10px]">${esc(initials(p.name))}</span>${esc(p.me ? `${p.name} (${L('du', 'you')})` : p.name)}</span>`;
+    const evOf = personEvents, chip = personChip;
 
     // Wer ist gerade wo / als Nächstes wo?
-    const where = shown.map((p) => {
-      const list = evOf(p);
-      const running = list.filter((x) => t >= x.w.from && t < x.w.to);
-      const cur = running.find((x) => !isLong(x.w)) || running[0];   // mehrtägige nur, wenn sonst nichts läuft
-      const next = list.find((x) => x.w.from > t);
-      // Kopf: Wann + Raum, darunter der Titel (einzeilig). Auf dem Handy steht die
-      // Statistik neben dem Namen, ab sm rechts in derselben Zeile.
-      const muted = 'text-slate-500 dark:text-slate-400';
-      const line = cur
-        ? `<span class="font-semibold text-red-600 dark:text-red-400">${L('jetzt', 'now')}</span> · <strong>${esc(cur.e.room)}</strong> <span class="${muted}">${L('bis', 'until')} ${endHm(cur.w.from, cur.w.to)}</span>
-           <span class="block truncate">${esc(cur.e.title)}</span>`
-        : next ? `<span class="font-semibold tabular-nums">${hm(next.w.from)}</span> <span class="${muted}">${esc(relLabel(next.w.from - t))}</span> · <strong>${esc(next.e.room)}</strong>
-           <span class="block truncate">${esc(next.e.title)}</span>`
-          : `<span class="${muted}">${L('keine weiteren Talks geplant', 'no more talks planned')}</span>`;
-      const stats = `${list.length} Talk${list.length === 1 ? '' : 's'}${!p.me && p.created_at ? ` · ${L('Stand', 'as of')} ${fStamp.format(p.created_at * 1000)}` : ''}`;
-      // Antippen klappt die weiteren Talks dieser Person auf
-      const open = gpOpen.has(p.pk);
-      const shownNow = cur || next;
-      const rest = list.filter((x) => x.w.to > t && x !== shownNow);
-      const MAX = gpAll.has(p.pk) ? Infinity : 2;   // erst nach Tipp auf „+ N weitere“ alles
-      const more = !rest.length
-        ? `<p class="px-2 py-1.5 text-sm ${muted}">${L('Danach nichts mehr geplant.', 'Nothing else planned after that.')}</p>`
-        : rest.slice(0, MAX).map((x) => {
-          const wd = data.days.find((d) => d.index === x.e.day)?.weekday || '';
-          return `<button type="button" data-open="${esc(x.e.guid)}" class="flex w-full min-w-0 items-center gap-2 rounded-lg px-2 py-1.5 text-left text-sm hover:bg-slate-100 dark:hover:bg-ink-850">
-            <span class="w-1 self-stretch rounded-full" style="background:${x.e.color}"></span>
-            <span class="w-[6.75rem] shrink-0 whitespace-nowrap text-xs tabular-nums ${muted}">${esc(wd)} <span class="font-semibold text-slate-700 dark:text-slate-200">${hm(x.w.from)}–${hm(x.w.to)}</span></span>
-            <span class="min-w-0 flex-1"><span class="block truncate font-medium">${esc(x.e.title)}</span><span class="block truncate text-xs ${muted}">${esc(x.e.room)}</span></span>
-          </button>`;
-        }).join('') + (rest.length > 2
-          ? `<button type="button" data-action="gp-more" data-pk="${esc(p.pk)}" class="px-2 pt-1 text-xs font-medium text-violet-600 underline underline-offset-2 dark:text-violet-300">${gpAll.has(p.pk) ? L('Weniger anzeigen', 'Show less') : L(`+ ${rest.length - 2} weitere`, `+ ${rest.length - 2} more`)}</button>`
-          : '');
-      return `<li class="py-1">
-        <button type="button" data-action="gp-where" data-pk="${esc(p.pk)}" aria-expanded="${open}" title="${open ? L('Zuklappen', 'Collapse') : L('Weitere Talks zeigen', 'Show more talks')}"
-          class="grid w-full grid-cols-[auto_minmax(0,1fr)] items-center gap-x-3 gap-y-1 rounded-lg py-1.5 text-left sm:grid-cols-[auto_minmax(0,1fr)_auto]">
-          <span class="order-1">${chip(p)}</span>
-          <span class="order-2 inline-flex items-center justify-end gap-1 text-right text-xs ${muted} sm:order-3">${stats}<span class="transition-transform ${open ? 'rotate-180' : ''}">${icon('chevron', 'size-4')}</span></span>
-          <span class="order-3 col-span-2 min-w-0 text-sm leading-snug sm:order-2 sm:col-span-1">${line}</span>
-        </button>
-        ${open ? `<div class="mb-1 mt-1 space-y-0.5 border-l-2 pl-2" style="border-color:${memberColor(p.pk)}">
-          <div class="px-2 text-[11px] font-semibold uppercase tracking-wider ${muted}">${L('Danach', 'After that')}</div>${more}
-          ${p.me ? '' : `<div class="no-print pt-1"><button type="button" data-action="gp-remove" data-pk="${esc(p.pk)}" class="inline-flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-xs font-medium text-red-600 hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-500/10">${icon('trash', 'size-3.5')}${L('Aus der Gruppe löschen', 'Delete from the group')}</button></div>`}</div>` : ''}
-      </li>`;
-    }).join('');
+    const where = shown.map((p) => personRow(p, t, '', true)).join('');
 
     // Alle Talks, die irgendwer gewählt hat, mit den Personen und ihren Zeiten
     const codes = new Set(shown.flatMap((p) => Object.keys(p.sel)));
@@ -3073,10 +3068,10 @@
               <div class="min-w-0 flex-1">
                 <div class="inline-flex items-center gap-1 text-sm font-semibold text-slate-700 dark:text-slate-200">${icon('pin', 'size-3.5')}${roomLink(e.room)}</div>
                 <h3 class="font-semibold leading-snug text-pretty">${esc(e.title)}</h3>
-                <div class="mt-1.5 flex flex-wrap gap-1.5">${who.map((p) => {
+                <div class="mt-1.5 flex flex-wrap items-center gap-1.5">${who.map((p) => {
                   const w = winOf(e, p.sel[e.code]);
                   return `<span class="inline-flex items-center gap-1">${chip(p, `title="${esc(p.name)}: ${hm(w.from)}–${hm(w.to)}"`)}${w.partial ? `<span class="text-[11px] text-slate-500 tabular-nums">${hm(w.from)}–${hm(w.to)}</span>` : ''}</span>`;
-                }).join('')}${everyone ? '<span class="rounded-full bg-emerald-100 px-2 py-0.5 text-xs font-semibold text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300">' + L('alle', 'all') + '</span>' : ''}</div>
+                }).join('')}${everyone ? `<span class="inline-flex h-6 items-center gap-1 rounded-full border border-emerald-500/50 pr-2.5 pl-1.5 text-xs font-semibold text-emerald-700 dark:text-emerald-300" title="${L('Alle sind dabei', 'Everyone is going')}">${icon('check', 'size-3.5')}${L('alle dabei', 'everyone')}</span>` : ''}</div>
               </div>
               ${toggleButton(e)}
             </div>`;
@@ -3098,7 +3093,7 @@
               class="inline-flex shrink-0 items-center gap-1.5 rounded-md px-3 py-1.5 text-sm font-medium transition-colors ${on ? 'bg-white text-slate-900 shadow-sm dark:bg-ink-700 dark:text-white' : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'}">${x.g ? groupDot(x.g) : ''}${esc(x.label)}</button>`;
           }).join('')}
         </div>` : ''}
-        <div data-save-badge class="mt-1 text-xs">${saveBadge()}</div>
+        ${renderGroupCard(true)}
         ${filterBar}
         <div class="mt-2 rounded-xl border border-slate-200 bg-white px-3 dark:border-ink-800 dark:bg-ink-900">
           <ul class="divide-y divide-slate-100 dark:divide-ink-850">${where || `<li class="py-3 text-sm text-slate-500">${L('Niemand ausgewählt – tippe oben auf einen Namen.', 'Nobody selected – tap a name above.')}</li>`}</ul>
@@ -3230,7 +3225,7 @@
       </ul>`],
     ['gruppe', 'users', 'Planning together (group)', `
       <ol>
-        <li><b>Create group</b> (in the menu under “Group” or in “My schedule”) and enter your name.</li>
+        <li><b>Create group</b> (in the menu or in the group plan) and enter your name.</li>
         <li>Send the <b>invite link</b> to your people. Whoever opens it also picks a name. Or: copy the link and paste it under <b>Join group</b> – handy in the web app.</li>
         <li>Done: everyone picks their talks as usual.</li>
       </ol>
@@ -3239,6 +3234,7 @@
         <li>The others’ plans arrive <b>every minute on their own</b> while the page is open. When someone changes something, a short notice appears.</li>
         <li>Each person can change <b>only their own plan</b>, so there are no conflicts.</li>
         <li>The <b>group plan</b> shows who is where right now and who attends which talks. Tap people to <b>show or hide</b> them, and “Shared talks only” shows where you are together.</li>
+        <li><b>“Where are the others?”</b> in My schedule unfolds the same at a glance: who is where now and what is next. Tap a person for more talks.</li>
         <li>In the calendar and the list, the others’ <b>initials</b> appear right on the talk.</li>
         <li>Plans travel <b>encrypted</b> via public Nostr relays. Anyone with the invite link can read all plans of the group, so only share it with people you trust.</li>
         <li><b>Several groups</b>, e.g. friends and your hackspace: just create or join more groups. Each group has its own row in the menu with a status dot; tap it for invite, change name, rename and leave.</li>
@@ -3259,7 +3255,8 @@
       <ul>
         <li><b>Export as JSON</b> saves your plan as a file, <b>Import from JSON</b> loads it again, replacing or merging.</li>
         <li><b>To calendar (.ics)</b> puts your talks into your phone or computer calendar, with your arrive/leave times.</li>
-        <li><b>Reset device</b> (menu or gear icon) deletes everything <b>on this device</b>: selection, group, name, settings. Type “reset” to confirm. Your other devices and the group stay unchanged.</li>
+        <li><b>Remove all talks</b> empties your plan; group and settings stay. All of this is in the menu under <b>Advanced</b>.</li>
+        <li><b>Reset device</b> (menu, under “Advanced”) deletes everything <b>on this device</b>: selection, group, name, settings. Type “reset” to confirm. Your other devices and the group stay unchanged.</li>
       </ul>`],
     ['offline', 'monitor', 'Offline and as an app', `
       <p>After the first visit the page also works <b>without internet</b>, with the last loaded schedule. When the network is back, it updates itself.</p>
@@ -3306,7 +3303,7 @@
         </ul>`],
       ['gruppe', 'users', 'Gemeinsam planen (Gruppe)', `
         <ol>
-          <li><b>Gruppe erstellen</b> (links unter „Gruppe“ oder in „Mein Fahrplan“), der Gruppe einen Namen geben und deinen Namen eingeben.</li>
+          <li><b>Gruppe erstellen</b> (im Menü oder im Gesamtplan), der Gruppe einen Namen geben und deinen Namen eingeben.</li>
           <li>Den <b>Einladungslink</b> an deine Leute schicken. Wer ihn öffnet, gibt sich ebenfalls einen Namen. Alternativ: Link kopieren und unter <b>Gruppe beitreten</b> einfügen – praktisch in der Web-App.</li>
           <li>Fertig: Jede Person wählt ihre Talks wie gewohnt.</li>
         </ol>
@@ -3315,6 +3312,7 @@
           <li>Die Pläne der anderen kommen <b>jede Minute von selbst</b>, solange die Seite offen ist. Ändert jemand etwas, erscheint ein kurzer Hinweis.</li>
           <li>Jede Person kann <b>nur ihren eigenen Plan</b> ändern. Konflikte gibt es deshalb nicht.</li>
           <li>Im <b>Gesamtplan</b> siehst du, wer gerade wo ist und wer welche Talks besucht. Personen lassen sich per Tippen <b>ein- und ausblenden</b>, und „Nur gemeinsame Talks“ zeigt, wo ihr zusammen seid.</li>
+          <li><b>„Wo sind die anderen?“</b> in „Mein Fahrplan“ klappt dasselbe auf: wer gerade wo ist und was als Nächstes kommt. Person antippen zeigt weitere Talks.</li>
           <li>Im Kalender und in der Liste stehen die <b>Kürzel</b> der anderen direkt am Talk.</li>
           <li>Die Pläne laufen <b>verschlüsselt</b> über öffentliche Nostr-Relays. Wer den Einladungslink hat, kann alle Pläne der Gruppe lesen, also nur an Vertraute weitergeben.</li>
           <li><b>Mehrere Gruppen</b>, z. B. Freunde und Hackspace: Einfach weitere Gruppen erstellen oder beitreten. Jede Gruppe hat links eine eigene Zeile mit Status-Punkt; antippen zeigt Einladen, Namen ändern, Umbenennen und Verlassen.</li>
@@ -3335,7 +3333,8 @@
         <ul>
           <li><b>Export als JSON</b> speichert deinen Plan als Datei, <b>Import aus JSON</b> lädt ihn wieder, als Ersatz oder zusammengeführt.</li>
           <li><b>In Kalender (.ics)</b> legt deine Talks in deinen Handy- oder Computer-Kalender, mit deinen Komme/Gehe-Zeiten.</li>
-          <li><b>Gerät zurücksetzen</b> (Menü bzw. Zahnrad) löscht alles <b>auf diesem Gerät</b>: Auswahl, Gruppe, Name, Einstellungen. Zum Bestätigen „reset“ eingeben. Deine anderen Geräte und die Gruppe bleiben unverändert.</li>
+          <li><b>Alle Talks entfernen</b> leert deinen Plan, Gruppe und Einstellungen bleiben. Du findest alles im Menü unter <b>Erweitert</b>.</li>
+          <li><b>Gerät zurücksetzen</b> (Menü, unter „Erweitert“) löscht alles <b>auf diesem Gerät</b>: Auswahl, Gruppe, Name, Einstellungen. Zum Bestätigen „reset“ eingeben. Deine anderen Geräte und die Gruppe bleiben unverändert.</li>
         </ul>`],
       ['offline', 'monitor', 'Offline und als App', `
         <p>Nach dem ersten Öffnen funktioniert die Seite <b>auch ohne Internet</b>, mit dem zuletzt geladenen Fahrplan. Ist wieder Netz da, aktualisiert sie sich von selbst.</p>
@@ -3379,7 +3378,8 @@
     }
     const main = $('#main');
     const keep = main.scrollTop;
-    if (route.view !== 'mein') groupCardOpen = false;   // Gruppen-Zeile ist beim Öffnen von „Mein Fahrplan“ immer zu
+    // Beim Wechsel der Ansicht startet alles rund um die Gruppe wieder zugeklappt
+    if (route.view !== foldView) { foldView = route.view; groupCardOpen = othersOpen = false; gpOpen.clear(); gpAll.clear(); }
     if (route.view === 'kalender') renderCalendar(opts);
     else if (route.view === 'liste') renderList();
     else if (route.view === 'mein') renderMine();
@@ -3467,6 +3467,7 @@
     'gp-more': (t) => { const pk = t.dataset.pk; gpAll.has(pk) ? gpAll.delete(pk) : gpAll.add(pk); render(); },
     'gp-all': () => { store.settings.gpHidden = []; save(); render(); },
     clear: async () => {
+      actions['close-menu']();
       const n = Object.keys(store.sel).length;
       const ok = await askChoice(L('Alles entfernen?', 'Remove everything?'), L(`Damit werden alle ${n} gewählten Talks samt Notizen aus diesem Browser gelöscht. Tipp: Vorher exportieren.`, `This deletes all ${n} selected talks with their notes from this browser. Tip: export first.`),
         [{ id: 'export', label: L('Erst exportieren', 'Export first') }, { id: 'yes', label: L('Alles entfernen', 'Remove all'), danger: true }, { id: null, label: L('Abbrechen', 'Cancel') }]);
@@ -3479,10 +3480,6 @@
   };
 
   document.addEventListener('click', (ev) => {
-    // Aufklappmenü schließen: nach Auswahl oder bei Tipp daneben
-    document.querySelectorAll('details[data-menu][open]').forEach((d) => {
-      if (!d.contains(ev.target) || ev.target.closest('[data-action]')) d.removeAttribute('open');
-    });
     const t = ev.target.closest('[data-toggle],[data-open],[data-action]');
     if (!t || t.closest('#dialog-root')) return;
     if (t.dataset.toggle) { ev.preventDefault(); ev.stopPropagation(); toggleSel(data.byGuid[t.dataset.toggle]); return; }
