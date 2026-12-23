@@ -14,7 +14,11 @@
   const LOOSE = '*';                 // Kalenderspalte „Ohne festen Raum“
   const OFFICIAL_URL = 'https://fahrplan.events.ccc.de/congress/2026/fahrplan/';
   const REPO_URL = 'https://github.com/itaintarco/kongress-kompass';
-  const STORE_KEY = 'fahrplan40c3:v1';
+  // ?demo=1: erfundene Gruppe aus data/demo.js zum Ausprobieren. Eigene Schlüssel im
+  // localStorage, kein Kontakt zu Relays – der echte Plan bleibt unberührt.
+  const DEMO = new URLSearchParams(location.search).get('demo') === '1';
+  const KEY_PREFIX = DEMO ? 'fahrplan40c3:demo:' : 'fahrplan40c3:';
+  const STORE_KEY = KEY_PREFIX + 'v1';
   const CACHE_KEY = 'fahrplan40c3:schedule';
   let resetting = false;   // während „Gerät zurücksetzen“: nichts mehr speichern
   const TZ = 'Europe/Berlin';
@@ -22,7 +26,7 @@
   const SLICE = 5;              // Minuten pro Rasterzeile im Kalender
   const MIN = 60000;
   const VENUE = window.VENUE;   // Hallen, Orte, Wege (data/venue.js)
-  const VIEWS = ['kalender', 'liste', 'mein', 'gruppe', 'vortragende', 'karte', 'statistik', 'anleitung'];
+  const VIEWS = ['live', 'kalender', 'liste', 'mein', 'gruppe', 'vortragende', 'karte', 'statistik', 'anleitung'];
 
   // ---------------------------------------------------------------- Helfer
   const $ = (s, r = document) => r.querySelector(s);
@@ -34,7 +38,7 @@
   // Gewählt wird im Menü; ein Wechsel lädt die Seite neu (alle Texte neu).
   const LANG = (() => {
     let l = '';
-    try { l = ((JSON.parse(localStorage.getItem('fahrplan40c3:v1')) || {}).settings || {}).lang || ''; } catch (e) { l = ''; }
+    try { l = ((JSON.parse(localStorage.getItem(STORE_KEY)) || {}).settings || {}).lang || ''; } catch (e) { l = ''; }
     if (l === 'de' || l === 'en') return l;
     return /^de\b/i.test(navigator.language || '') ? 'de' : 'en';
   })();
@@ -130,7 +134,8 @@
   // ---- Kompakte Kodierung für die URL (#…&p=…) -------------------------
   // Binär: Anzahl, dann pro Talk (nach ID sortiert) der Abstand zur vorigen
   // Talk-ID, Flags, optional komme/gehe (Minuten ab Beginn) und Notiz (UTF-8).
-  // Events ohne festen Raum haben keine Zahlen-ID. Sie folgen in einem zweiten
+  // Flags: 1 = komme/gehe, 2 = Notiz, 4 = festgelegt, 8 = übersprungen (ältere Versionen übergehen das).
+  // Events ohne festen Raum und wiederholte Events haben keine (eindeutige) Zahlen-ID. Sie folgen in einem zweiten
   // Abschnitt: Anzahl, dann je 6 Byte vom Anfang der GUID, sonst wie oben.
   // Ältere App-Versionen lesen nur den ersten Abschnitt und ignorieren den Rest.
   // Alle Zahlen als Varint (1 Byte bis 127). Danach deflate über den im Browser
@@ -175,7 +180,7 @@
       const partial = a > 0 || (l !== null && (!e || l < e.dur));
       const note = (s.note || '').trim();
       const nb = note ? enc.encode(note) : null;
-      v((partial ? 1 : 0) | (nb ? 2 : 0));
+      v((partial ? 1 : 0) | (nb ? 2 : 0) | (s.pick ? 4 : 0) | (s.skip ? 8 : 0));
       if (partial) { v(a); v(l === null ? (e ? e.dur : 0) : l); }
       if (nb) { v(nb.length); for (const b of nb) out.push(b); }
     };
@@ -203,7 +208,7 @@
       let a = 0, l = null, note = '';
       if (f & 1) { a = v(); l = v(); }
       if (f & 2) { const len = v(); note = dec.decode(bytes.subarray(i, i + len)); i += len; }
-      return { a, l, note };
+      return Object.assign({ a, l, note }, f & 4 && { pick: true }, f & 8 && { skip: true });
     };
     const count = v();
     let id = 0;
@@ -413,7 +418,7 @@
       out.push({
         guid: f.UID.toLowerCase(), title: unesc(f.SUMMARY || ''), start, end: end > start ? end : start,
         place: unesc(f.LOCATION || ''), url: /^https:\/\//.test(f.URL || '') ? f.URL : '',
-        track: (f.CATEGORIES || '').split(',').map(unesc).filter((c) => c && c !== 'official')[0] || '',
+        track: (f.CATEGORIES || '').split(',').map(unesc).filter((c) => c && c !== 'official' && c !== 'not recorded')[0] || '',
         description: unesc(f.DESCRIPTION || '').replace(/^Full details: \S+\s*(Description:\s*)?/, ''),
       });
     }
@@ -509,8 +514,19 @@
     }
     const roomIndex = (n) => rooms.findIndex((r) => r.name === n);
     events.sort((a, b) => a.start - b.start || roomIndex(a.col) - roomIndex(b.col));
+    // Wiederholte Events teilen sich Code und ID. Jeder Termin bekommt darum einen
+    // eigenen Schlüssel aus der GUID, wie Events ohne Raum. Alte Links und Pläne
+    // kennen nur Code oder ID: Die führen wie bisher zum letzten Termin.
     const byGuid = {}, byCode = {};
-    const byId = {}, byShort = {};
+    const byId = {}, byShort = {}, byOldCode = {};
+    const perCode = {};
+    events.forEach((e) => { perCode[e.code] = (perCode[e.code] || 0) + 1; });
+    events.forEach((e) => {
+      if (perCode[e.code] < 2) return;
+      byOldCode[e.code] = e;
+      if (Number.isFinite(e.id)) byId[e.id] = e;
+      e.code = 'u' + shortOf(e.guid); e.id = null;
+    });
     events.forEach((e) => { byGuid[e.guid] = e; byShort[shortOf(e.guid)] = e; byCode[e.code] = e; if (Number.isFinite(e.id)) byId[e.id] = e; });
 
     const spk = new Map();
@@ -522,7 +538,7 @@
 
     return {
       title: c.title, acronym: c.acronym, version: raw.schedule.version,
-      rooms, roomByName, tracks: c.tracks || [], days, events, byGuid, byCode, byId, byShort, speakers,
+      rooms, roomByName, tracks: c.tracks || [], days, events, byGuid, byCode, byId, byShort, byOldCode, speakers,
     };
   }
 
@@ -534,7 +550,7 @@
       if (data.byCode[c]) continue;
       const id = /^id(\d+)$/.exec(c);
       const was = old && old.byCode[c];
-      const e = (id && data.byId[id[1]]) || (looseHex(c) && data.byShort[looseHex(c)]) || (was && data.byGuid[was.guid]);
+      const e = data.byOldCode[c] || (id && data.byId[id[1]]) || (looseHex(c) && data.byShort[looseHex(c)]) || (was && data.byGuid[was.guid]);
       if (!e) continue;
       if (!sel[e.code]) sel[e.code] = sel[c];
       delete sel[c];
@@ -601,20 +617,88 @@
       .sort((x, y) => win(x).from - win(y).from);
   }
   const missing = () => Object.keys(store.sel).filter((c) => !data.byCode[c]);
-  function conflictMap() {
-    const list = myEvents().filter((e) => !isLong(win(e)));
-    const map = {};
-    for (let i = 0; i < list.length; i++) {
-      for (let j = i + 1; j < list.length; j++) {
-        const A = win(list[i]), B = win(list[j]);
-        if (B.from >= A.to) continue;
-        if (A.from < B.to && B.from < A.to) {
-          (map[list[i].guid] = map[list[i].guid] || []).push(list[j]);
-          (map[list[j].guid] = map[list[j].guid] || []).push(list[i]);
-        }
+  // Überschneidungen sind erlaubt: Man merkt sich mehrere Talks und legt sich
+  // später fest. Zustand je gewähltem Talk:
+  //   plain  nichts Festes oder Offenes zur selben Zeit
+  //   open   überschneidet sich, noch nicht entschieden
+  //   pick   festgelegt
+  //   alt    überschneidet sich mit einem festgelegten Talk
+  //   skip   ausgelassen: bleibt gemerkt, zählt aber nirgends mit
+  // Mehrtägige Events laufen nebenher und überschneiden sich mit nichts.
+  // Sind zwei festgelegte gleichzeitig (z. B. nach dem Zusammenführen), gelten beide als offen.
+  const stateCache = new WeakMap();   // nur für die Pläne anderer, die ändern sich nicht laufend
+  function statesOf(sel) {
+    const hit = sel !== store.sel && stateCache.get(sel);
+    if (hit && hit.data === data) return hit.map;
+    const list = Object.keys(sel).filter((c) => !sel[c].skip).map((c) => data.byCode[c]).filter(Boolean)
+      .map((e) => ({ e, w: winOf(e, sel[e.code]), flag: !!sel[e.code].pick, conf: [] }))
+      .sort((x, y) => x.w.from - y.w.from);
+    list.forEach((x, i) => {
+      for (let j = i + 1; j < list.length && list[j].w.from < x.w.to; j++) {
+        const y = list[j];
+        if (x.w.from < y.w.to && !isLong(x.w) && !isLong(y.w)) { x.conf.push(y); y.conf.push(x); }
       }
-    }
+    });
+    list.forEach((x) => { x.pick = x.flag && x.conf.length > 0 && !x.conf.some((y) => y.flag); });
+    list.forEach((x) => { x.alt = !x.pick && x.conf.some((y) => y.pick); });
+    const map = {};
+    Object.keys(sel).forEach((c) => { const e = sel[c].skip && data.byCode[c]; if (e) map[e.guid] = { st: 'skip', conf: [] }; });
+    list.forEach((x) => {
+      const st = x.pick ? 'pick' : x.alt ? 'alt' : x.conf.some((y) => !y.alt) ? 'open' : 'plain';
+      map[x.e.guid] = { st, conf: x.conf.map((y) => y.e) };
+    });
+    if (sel !== store.sel) stateCache.set(sel, { data, map });
     return map;
+  }
+  const myStates = () => statesOf(store.sel);
+  const isMaybe = (x) => !!x && (x.st === 'open' || x.st === 'alt');
+  const withoutSkipped = (sel) => Object.fromEntries(Object.entries(sel).filter(([, s]) => !s.skip));
+  // Ohne Alternativen und Ausgelassenes: das, wo ich hingehe oder vielleicht hingehe
+  function goingEvents() {
+    const states = myStates();
+    return myEvents().filter((e) => states[e.guid].st !== 'alt' && states[e.guid].st !== 'skip');
+  }
+  // Talks eines Tages zu Blöcken: offene Talks, die zusammenhängen, bilden einen
+  // Block; Alternativen hängen an ihrem festgelegten Talk.
+  function planUnits(items, states, sel = store.sel) {
+    const units = [], win = (e) => winOf(e, sel[e.code]);
+    items.filter((e) => states[e.guid].st !== 'alt').forEach((e) => {
+      const w = win(e), open = states[e.guid].st === 'open';
+      const last = units[units.length - 1];
+      if (open && last && last.open && w.from < last.to) { last.items.push(e); last.to = Math.max(last.to, w.to); }
+      else units.push({ open, items: [e], alts: [], from: w.from, to: w.to });
+    });
+    items.filter((e) => states[e.guid].st === 'alt').forEach((e) => {
+      const u = units.find((x) => !x.open && states[x.items[0].guid].st === 'pick' && states[e.guid].conf.includes(x.items[0]));
+      if (u) u.alts.push(e);
+      else units.push({ open: false, items: [e], alts: [], from: win(e).from, to: win(e).to });   // festgelegter Talk steht an einem anderen Tag
+    });
+    return units.sort((a, b) => a.from - b.from);
+  }
+  function setPick(e, on) {
+    const s = e && store.sel[e.code];
+    if (!s) return;
+    if (on) {
+      myStates()[e.guid].conf.forEach((o) => { delete store.sel[o.code].pick; });
+      s.pick = true;
+      delete s.skip;
+      toast(L(`Festgelegt: ${e.title}`, `Picked: ${e.title}`));
+    } else {
+      delete s.pick;
+      toast(L('Wieder offen', 'Open again'));
+    }
+    save();
+    render();
+  }
+  function setSkip(list, on) {
+    list.forEach((e) => {
+      const s = e && store.sel[e.code];
+      if (!s) return;
+      if (on) { s.skip = true; delete s.pick; } else delete s.skip;
+    });
+    toast(on ? L('Übersprungen', 'Skipped') : L('Wieder dabei', 'Back in your schedule'));
+    save();
+    render();
   }
   // Zeitänderungen lassen sich in der URL nicht merken – bleibt aus.
   const changedInfo = () => null;
@@ -632,8 +716,10 @@
       toast(L(`Entfernt: ${e.title}`, `Removed: ${e.title}`));
     } else {
       store.sel[e.code] = snapshot(e);
-      const c = conflictMap()[e.guid];
-      toast(c ? L(`Hinzugefügt – überschneidet sich mit „${c[0].title}“`, `Added – overlaps with “${c[0].title}”`) : L(`Hinzugefügt: ${e.title}`, `Added: ${e.title}`), c ? 'warn' : 'ok');
+      const { st, conf } = myStates()[e.guid];
+      toast(st === 'alt' ? L(`Als Alternative gemerkt: ${e.title}`, `Saved as an alternative: ${e.title}`)
+        : st === 'open' ? L(`Gemerkt: ${e.title} – eine von ${conf.length + 1} Optionen`, `Saved: ${e.title} – one of ${conf.length + 1} options`)
+          : L(`Hinzugefügt: ${e.title}`, `Added: ${e.title}`));
     }
     save();
     render();
@@ -735,6 +821,23 @@
         : 'border-slate-300 bg-white/80 text-slate-500 hover:border-orange-500 hover:text-orange-500 dark:border-ink-700 dark:bg-ink-900/80 dark:text-slate-400'}">
       ${icon(on ? 'check' : 'plus', size === 'lg' ? 'size-5' : 'size-4')}</button>`;
   }
+  // Schildchen am Talk: offen, festgelegt oder Alternative
+  function stateLabel(st, cls = 'text-[11px]') {
+    const [ic, text, color] = {
+      open: ['help', L('Option', 'Option'), 'text-orange-700 dark:text-orange-400'],
+      pick: ['check', L('Festgelegt', 'Picked'), 'text-emerald-700 dark:text-emerald-400'],
+      alt: ['list', L('Alternative', 'Alternative'), 'text-slate-500 dark:text-slate-400'],
+      skip: ['x', L('Übersprungen', 'Skipped'), 'text-slate-500 dark:text-slate-400'],
+    }[st] || [];
+    return ic ? `<span class="inline-flex items-center gap-1 ${cls} font-semibold ${color}">${icon(ic, 'size-3')}${text}</span>` : '';
+  }
+  function pickButton(e, st) {
+    if (st === 'skip') return `<button type="button" data-action="unskip" data-guid="${esc(e.guid)}" class="${btnSoft} no-print shrink-0 px-2.5 py-1 text-xs whitespace-nowrap">${icon('refresh', 'size-3.5')}${L('Doch hingehen', 'Go after all')}</button>`;
+    if (st !== 'open' && st !== 'alt' && st !== 'pick') return '';
+    const on = st === 'pick';
+    return `<button type="button" data-action="${on ? 'unpick' : 'pick'}" data-guid="${esc(e.guid)}" class="${btnSoft} no-print shrink-0 px-2.5 py-1 text-xs whitespace-nowrap">${icon(on ? 'refresh' : 'check', 'size-3.5')}${on
+      ? L('Wieder offen lassen', 'Undo pick') : st === 'alt' ? L('Zu diesem wechseln', 'Switch to this one') : L('Diesen nehmen', 'Pick this one')}</button>`;
+  }
   const trackPill = (e) => e.track
     ? `<span class="inline-flex items-center gap-1.5 text-xs font-medium" style="color:color-mix(in oklab, ${e.color} 75%, currentColor)"><span class="size-2 shrink-0 rounded-full" style="background:${e.color}"></span>${esc(e.track)}</span>`
     : '';
@@ -814,6 +917,7 @@
       </div>
       <div data-side-scroll class="min-h-0 flex-1 overflow-y-auto overscroll-contain px-3" style="padding-bottom:calc(1rem + env(safe-area-inset-bottom))">
         <nav class="space-y-0.5">
+          ${navItem('live', L('Live-Fahrplan', 'Live Schedule'), 'clock')}
           <div class="flex items-center gap-1">
             <div class="min-w-0 flex-1">${navItem('kalender', L('Programm-Kalender', 'Programme calendar'), 'calendar')}</div>
             ${days ? `<button type="button" data-action="side-cal" aria-expanded="${sideCalOpen}" aria-label="${sideCalOpen ? L('Tage einklappen', 'Collapse days') : L('Tage zeigen', 'Show days')}"
@@ -869,7 +973,7 @@
   }
 
   function renderTopbar() {
-    const titles = { kalender: L('Kalender', 'Calendar'), liste: L('Programm', 'Programme'), mein: L('Mein Fahrplan', 'My schedule'), gruppe: L('Gesamtplan', 'Group plan'), vortragende: L('Vortragende', 'Speakers'), karte: L('Karte', 'Map'), statistik: L('Statistik', 'Statistics'), anleitung: L('Anleitung', 'Guide') };
+    const titles = { live: L('Live-Fahrplan', 'Live Schedule'), kalender: L('Kalender', 'Calendar'), liste: L('Programm', 'Programme'), mein: L('Mein Fahrplan', 'My schedule'), gruppe: L('Gesamtplan', 'Group plan'), vortragende: L('Vortragende', 'Speakers'), karte: L('Karte', 'Map'), statistik: L('Statistik', 'Statistics'), anleitung: L('Anleitung', 'Guide') };
     $('#topbar').innerHTML = `
       <button type="button" data-action="open-menu" class="rounded-lg p-2 text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-ink-800" aria-label="${L('Menü', 'Menu')}">${icon('menu')}</button>
       <div class="min-w-0 flex-1">
@@ -886,16 +990,15 @@
         ${icon(ic, 'size-[22px]')}${label}
         ${badge ? `<span class="absolute top-1 left-1/2 ml-2 rounded-full bg-orange-500 px-1.5 text-[10px] font-semibold leading-4 text-white">${badge}</span>` : ''}</a>`;
     };
-    $('#bottomnav').innerHTML = item('kalender', L('Kalender', 'Calendar'), 'calendar') + item('liste', L('Liste', 'List'), 'list')
+    $('#bottomnav').innerHTML = item('live', 'Live', 'clock') + item('kalender', L('Kalender', 'Calendar'), 'calendar') + item('liste', L('Liste', 'List'), 'list')
       + item('mein', L('Mein Plan', 'My plan'), 'star', count || '') + item('karte', L('Karte', 'Map'), 'map')
-      + item('gruppe', L('Gruppe', 'Group'), 'users', hasGroup() ? Object.keys(members).length + 1 : '')
-      + item('vortragende', L('Personen', 'People'), 'mic');
+      + item('gruppe', L('Gruppe', 'Group'), 'users', hasGroup() ? Object.keys(members).length + 1 : '');
   }
 
   // ---------------------------------------------------------------- Jetzt / Als Nächstes
   function nowStatus() {
     const t = now();
-    const list = myEvents();
+    const list = goingEvents();
     const current = list.filter((e) => { const w = win(e); return t >= w.from && t < w.to; })
       .sort((a, b) => isLong(win(a)) - isLong(win(b)));   // mehrtägige zuletzt
     const next = list.find((e) => win(e).from > t);
@@ -935,6 +1038,140 @@
     return `<div class="flex flex-col gap-2 sm:flex-row">${parts.join('')}</div>`;
   }
 
+  // ---------------------------------------------------------------- Live-Fahrplan
+  // Für unterwegs: nur der laufende und der nächste Zeitblock, von mir oder jemandem aus der Gruppe.
+  // Congress-Tag von 6 bis 6 Uhr: day_start/day_end lassen am ersten und letzten Tag Talks außen vor
+  function congressDay(t) {
+    return data?.days.find((d) => { const from = Date.parse(d.date + 'T06:00:00+01:00'); return t >= from && t < from + 24 * 60 * MIN; })?.index;
+  }
+
+  // Blöcke für jetzt und als Nächstes, mit allen offenen Optionen, die noch nicht vorbei sind.
+  // Nach dem Festlegen sind die Alternativen ausgeblendet; u.alts braucht nur noch das Überspringen.
+  function liveSlots(sel, t) {
+    const states = statesOf(sel);
+    const w = (e) => winOf(e, sel[e.code]);
+    const list = Object.keys(sel).map((c) => data.byCode[c]).filter(Boolean).sort((a, b) => w(a).from - w(b).from);
+    const left = (es) => es.filter((e) => w(e).to > t);
+    const slots = planUnits(list.filter((e) => states[e.guid].st !== 'skip'), states, sel)
+      .map((u) => ({ items: left(u.items.filter((e) => states[e.guid].st !== 'alt')), alts: left(u.alts) }))
+      .filter((u) => u.items.length);
+    const running = (u) => u.items.some((e) => w(e).from <= t);
+    const long = (u) => isLong(w(u.items[0]));   // mehrtägige: laufen nebenher, deshalb zuletzt
+    const current = slots.filter(running).sort((a, b) => long(a) - long(b));
+    const next = slots.find((u) => !running(u) && !long(u)) || slots.find((u) => !running(u)) || null;
+    const until = next ? w(next.items[0]).from : Infinity;
+    const skipped = left(list.filter((e) => states[e.guid].st === 'skip')).filter((e) => w(e).from <= until);
+    return { states, w, list, current, next, skipped };
+  }
+
+  const FROM_MAX = 60;   // so viele Minuten nach einem Talk gilt sein Raum noch als Standort
+  let livePk = '';       // wessen Plan zu sehen ist ('' = meiner)
+  function renderLive() {
+    const t = now();
+    if (livePk && !members[livePk]) livePk = '';
+    const other = livePk ? members[livePk] : null;
+    const { states, w, list, current, next, skipped } = liveSlots(other ? other.sel : store.sel, t);
+    const today = congressDay(t);
+    const muted = 'text-sm text-slate-600 dark:text-slate-400';
+
+    // Wo ich vermutlich bin: im laufenden Talk, sonst im zuletzt besuchten.
+    // Bei mehreren Optionen ist das unklar → keine Aussage über den Weg.
+    let here = null;
+    if (!other) {
+      const going = goingEvents().filter((e) => !isLong(w(e)));
+      const cur = going.filter((e) => w(e).from <= t && w(e).to > t);
+      const last = going.filter((e) => w(e).to <= t && t - w(e).to <= FROM_MAX * MIN).sort((a, b) => w(b).to - w(a).to)[0];
+      here = cur.length ? (cur.length === 1 ? cur[0] : null) : last && states[last.guid].st !== 'open' ? last : null;
+    }
+    // Wann muss ich los? Nur, wenn beide Orte bekannt sind.
+    const wayRow = (e, big) => {
+      if (!here || here === e || e.day !== here.day || here.open || e.open || w(e).from <= t) return '';
+      const row = (ic, html, warn) => `<p class="flex items-start gap-2 rounded-lg text-sm ${big ? 'mt-3 px-3 py-2' : 'mt-1.5 px-2 py-1'} ${warn ? 'bg-amber-100 text-amber-900 dark:bg-amber-500/15 dark:text-amber-200' : 'bg-slate-100 dark:bg-ink-850'}">${icon(ic, 'size-4 mt-0.5 shrink-0')}<span>${html}</span></p>`;
+      if (here.room === e.room) return row('check', L('Im selben Raum', 'In the same room'));
+      const a = VENUE.find(here.room), b = VENUE.find(e.room), way = VENUE.route(a, b);
+      if (!way || !way.min) return '';
+      const leave = w(e).from - way.min * MIN;
+      const tight = w(e).from - w(here).to < (way.min + WALK_SPARE) * MIN;   // wie im ganzen Plan
+      const late = leave <= t;
+      return row('arrow', `<strong>${late ? L('Jetzt losgehen', 'Go now') : L(`Spätestens ${hm(leave)} los`, `Leave by ${hm(leave)}`)}</strong>${tight ? L(' – knapp!', ' – tight!') : ''} ·
+        <a href="${hashFor({ view: 'karte', o: b.id, von: a.id })}" data-action="to-map" class="underline underline-offset-2">${walkText(way.min)}</a>${big ? ` ${L('ab', 'from')} ${esc(here.room)}` : ''}`, late || tight);
+    };
+
+    const card = (e, big) => {
+      const x = w(e), st = states[e.guid].st, live = x.from <= t;
+      const note = !other && store.sel[e.code]?.note;
+      const day = e.day === today ? '' : `${esc(data.days.find((d) => d.index === e.day)?.[big ? 'label' : 'weekday'] || '')} · `;
+      const done = live ? clamp(Math.round((t - x.from) / (x.to - x.from) * 100), 0, 100) : 0;
+      const min = Math.max(1, Math.round((x.to - t) / MIN));
+      return `
+      <li><div role="button" tabindex="0" data-open="${esc(e.guid)}" class="flex cursor-pointer items-stretch gap-3 rounded-xl border bg-white dark:bg-ink-900 ${big ? 'p-4' : 'px-3 py-2'} border-slate-200 shadow-xs dark:border-ink-800">
+        <div class="w-1 shrink-0 rounded-full" style="background:${e.color}"></div>
+        <div class="min-w-0 flex-1">
+          <h3 class="text-pretty ${big ? 'line-clamp-3 text-xl leading-snug font-bold' : 'line-clamp-2 leading-tight font-bold'}">${esc(e.title)}</h3>
+          ${st === 'pick' || (other && st !== 'plain') ? `<div class="mt-0.5">${stateLabel(st, 'text-xs')}</div>` : ''}
+          <p class="flex items-start gap-1.5 leading-snug font-semibold ${big ? 'mt-2 text-lg' : 'mt-1 text-sm'}">${icon('pin', big ? 'size-5 mt-0.5 shrink-0' : 'size-4 mt-0.5 shrink-0')}<span class="min-w-0 break-words">${roomLink(e.room)}</span></p>
+          <div class="mt-1 flex items-center justify-between gap-2">
+            <p class="text-sm text-slate-600 tabular-nums dark:text-slate-400">${day}${hm(x.from)}–${endHm(x.from, x.to)} · <span class="font-semibold whitespace-nowrap ${live ? 'text-red-600 dark:text-red-400' : 'text-orange-700 dark:text-orange-400'}">${live && isLong(x) ? L('läuft', 'on now') : live ? L(`noch ${min} min`, `${min} min left`) : relLabel(x.from - t)}</span></p>
+            ${other ? toggleButton(e) : pickButton(e, st)}
+          </div>
+          ${live ? `<div class="overflow-hidden rounded-full bg-slate-200 dark:bg-ink-700 ${big ? 'mt-3 h-1.5' : 'mt-1.5 h-1'}" aria-hidden="true"><div class="h-full rounded-full bg-red-500" style="width:${done}%"></div></div>` : ''}
+          ${wayRow(e, big)}
+          ${note ? `<p class="mt-2 line-clamp-3 rounded-lg bg-slate-50 px-2 py-1 text-sm whitespace-pre-line dark:bg-ink-850">${esc(note)}</p>` : ''}
+          ${!other && memberChips(e) ? `<div class="mt-1.5">${memberChips(e, big ? 'lg' : 'sm')}</div>` : ''}
+        </div>
+      </div></li>`;
+    };
+    // Große Karten nur, wenn es nichts zu entscheiden gibt; sonst kompakt, damit möglichst alles auf den Bildschirm passt
+    const roomy = [...current, next].every((u) => !u || u.items.length === 1) && current.length < 2;
+    const slot = (u, isNow) => {
+      const n = u.items.length;
+      const skip = other ? '' : `<button type="button" data-action="skip" data-guids="${[...u.items, ...u.alts].map((e) => esc(e.guid)).join(',')}" class="${btnGhost} -my-1 px-2.5 py-1.5 text-xs">${icon('x', 'size-3.5')}${n > 1 ? L('Alle überspringen', 'Skip all') : L('Überspringen', 'Skip')}</button>`;
+      return `
+      <section>
+        <div class="mb-1.5 flex items-center justify-between gap-2 px-1">
+          <h2 class="flex items-center gap-2 text-sm font-semibold ${isNow ? 'text-red-600 dark:text-red-400' : 'text-orange-700 dark:text-orange-400'}">${isNow ? '<span class="size-2 rounded-full bg-red-500"></span>' : ''}${isNow ? L('Jetzt', 'Now') : L('Als Nächstes', 'Up next')}${n > 1 ? ` · ${n} ${L('Optionen', 'options')}` : ''}</h2>${skip}
+        </div>
+        <ul class="space-y-1.5">${u.items.map((e) => card(e, roomy)).join('')}</ul>
+      </section>`;
+    };
+
+    // Umschalten zwischen mir und allen aus meinen Gruppen
+    const people = Object.entries(members).sort(([, a], [, b]) => a.name.localeCompare(b.name, LANG));
+    const chip = (pk, name, title) => {
+      const on = livePk === pk, color = pk ? memberColor(pk) : '#f97316';
+      return `<button type="button" data-action="live-person" data-pk="${esc(pk)}" aria-pressed="${on}" title="${esc(title)}"
+        class="inline-flex max-w-full items-center gap-1.5 rounded-full border-2 py-1 pr-3 pl-1 text-sm font-medium ${on ? 'bg-slate-100 dark:bg-ink-800' : 'border-transparent text-slate-600 dark:text-slate-400'}" style="${on ? `border-color:${color}` : ''}">
+        <span class="grid size-6 shrink-0 place-items-center rounded-full text-[10px] font-semibold text-white" style="background:${color}">${esc(initials(name))}</span><span class="truncate">${esc(pk ? title : L('Ich', 'Me'))}</span></button>`;
+    };
+    const chips = people.length ? `<div class="no-print flex flex-wrap gap-1" role="group" aria-label="${L('Wessen Plan?', 'Whose schedule?')}">
+      ${chip('', myName() || L('Ich', 'Me'), L('Mein Plan', 'My plan'))}${people.map(([pk, m]) => chip(pk, m.name, gs.list.length > 1 && gById(m.gid) ? `${m.name} · ${gLabel(gById(m.gid))}` : m.name)).join('')}</div>` : '';
+
+    let free = '';
+    if (current.every((u) => isLong(w(u.items[0]))) && next && today) {
+      const first = next.items[0];
+      free = first.day === today ? L(`Frei bis ${hm(w(first).from)}`, `Free until ${hm(w(first).from)}`) : L('Heute keine weiteren Talks', 'No more talks today');
+    }
+    const nothing = `
+      <div class="rounded-2xl border border-dashed border-slate-300 p-6 text-center dark:border-ink-700">
+        <h2 class="text-lg font-semibold">${list.length ? L('Keine weiteren Talks geplant', 'No more talks planned') : L('Noch keine Talks gewählt', 'No talks selected yet')}</h2>
+      </div>`;
+    const skippedRows = skipped.length ? `
+      <section>
+        <h2 class="mb-1 px-1 text-xs font-semibold text-slate-500 dark:text-slate-400">${L('Übersprungen', 'Skipped')}</h2>
+        <ul class="space-y-1">${skipped.map((e) => `<li class="flex items-center gap-2 px-1 text-sm"><button type="button" data-open="${esc(e.guid)}" class="min-w-0 flex-1 truncate text-left text-slate-600 dark:text-slate-400"><span class="tabular-nums">${hm(w(e).from)}</span> ${esc(e.title)}</button>${pickButton(e, 'skip')}</li>`).join('')}</ul>
+      </section>` : '';
+    $('#view').innerHTML = `
+      <div class="mx-auto max-w-xl space-y-3 px-3 py-3 sm:px-5 lg:py-6">
+        <h1 class="sr-only">${L('Live-Fahrplan', 'Live Schedule')}</h1>
+        ${chips}${appWelcome()}
+        ${free ? `<p class="flex items-center gap-2 px-1 ${muted}">${icon('coffee', 'size-4 shrink-0')}${free}</p>` : ''}
+        ${current.map((u) => slot(u, true)).join('')}${next ? slot(next, false) : ''}
+        ${current.length || next ? '' : nothing}
+        ${skippedRows}
+        <a href="${hashFor({ view: 'kalender', day: today || defaultDay() })}" class="${btnGhost} w-full">${icon('calendar', 'size-4')}${L('Was läuft sonst?', 'What else is on?')}</a>
+      </div>`;
+  }
+
   // ---------------------------------------------------------------- Kalender
   let calRoomsOpen = false;   // Raum-Knöpfe über dem Kalender aufgeklappt
   function renderCalendar(opts) {
@@ -949,7 +1186,7 @@
     const roomCol = {};
     rooms.forEach((r, i) => { roomCol[r.name] = i + 2; });
     const visible = dayEvents.filter((e) => roomCol[e.col]);
-    const conflicts = conflictMap();
+    const states = myStates();
     const onlyMine = store.settings.onlyMine;
 
     const half = 30 * MIN;
@@ -1009,13 +1246,15 @@
     // Veranstaltungen
     visible.forEach((e) => {
       const sel = isSel(e.guid);
-      const conf = sel && conflicts[e.guid];
+      const st = sel ? states[e.guid].st : '';
       const w = sel ? win(e) : null;
       const fade = onlyMine && !sel;
       cells.push(`
       <div role="button" tabindex="0" data-open="${esc(e.guid)}"
         class="group @container relative z-10 m-px flex min-w-0 overflow-hidden rounded-md border text-left shadow-xs transition-[box-shadow,opacity] hover:z-20 hover:shadow-md cursor-pointer
-          ${sel ? 'border-orange-500 ring-1 ring-orange-500 bg-orange-50 dark:bg-orange-500/10' : 'border-slate-200 bg-white dark:border-ink-800 dark:bg-ink-900'}
+          ${st === 'open' ? 'border-2 border-dashed border-orange-500 bg-white dark:bg-ink-900'
+            : st === 'alt' || st === 'skip' ? 'border-dashed border-orange-400 bg-white opacity-60 hover:opacity-100 dark:bg-ink-900'
+              : sel ? 'border-orange-500 ring-1 ring-orange-500 bg-orange-50 dark:bg-orange-500/10' : 'border-slate-200 bg-white dark:border-ink-800 dark:bg-ink-900'}
           ${fade ? 'opacity-30 hover:opacity-100' : ''}"
         style="grid-row:${rowOf(e.start)} / ${rowEnd(e)};grid-column:${roomCol[e.col] + (lane[e.guid] || 0)}">
         <div class="hidden w-[4.25rem] shrink-0 flex-col gap-0.5 px-2 py-2 text-sm leading-tight tabular-nums text-slate-900 @[17rem]:flex" style="background:${e.color}">
@@ -1033,7 +1272,7 @@
           <div class="mt-auto flex flex-wrap items-center gap-x-2 gap-y-0.5 pt-0.5">
             ${trackPill(e)}
             ${w && w.partial ? `<span class="text-[11px] font-medium text-orange-600 dark:text-orange-400">${icon('door', 'size-3 inline')} ${hm(w.from)}–${hm(w.to)}</span>` : ''}
-            ${conf ? `<span class="inline-flex items-center gap-1 text-[11px] font-semibold text-red-600 dark:text-red-400">${icon('alert', 'size-3')}${L('Überschneidung', 'Overlap')}</span>` : ''}
+            ${stateLabel(st)}
             ${memberChips(e)}
           </div>
         </div>
@@ -1047,7 +1286,6 @@
     }
 
     const mineToday = myEvents().filter((e) => e.day === day.index).length;
-    const nowCard = renderNowCard(true);
     $('#view').innerHTML = `
       <div class="cal-wrap" style="width:max(100%, calc(3.25rem + ${nCols} * var(--cal-col)))">
       <div class="cal-head z-40 border-b border-slate-200 bg-white px-3 pt-3 pb-3 sm:px-5 sm:pt-5 dark:border-ink-800 dark:bg-ink-950" style="width:${$('#main').clientWidth}px">
@@ -1055,7 +1293,6 @@
           <h1 class="text-xl font-bold sm:text-2xl">${esc(day.label)}</h1>
           <span class="pb-0.5 text-sm text-slate-500 dark:text-slate-400">${L(`Tag ${day.index} · ${visible.length} Veranstaltungen · ${mineToday} gewählt`, `Day ${day.index} · ${visible.length} events · ${mineToday} selected`)}</span>
         </div>
-        ${nowCard ? `<div class="mt-3">${nowCard}</div>` : ''}
         <div class="no-scrollbar -mx-3 mt-3 flex gap-2 overflow-x-auto px-3 sm:mx-0 sm:px-0">${dayTabs}</div>
         <div class="mt-3 flex flex-wrap items-center gap-2">
           <label class="inline-flex cursor-pointer items-center gap-2 rounded-full border border-slate-200 px-3 py-1 text-xs font-medium dark:border-ink-700">
@@ -1128,20 +1365,56 @@
     }, true);
   })();
 
+  // ---------------------------------------------------------------- Kategorien
+  // Nur das kuratierte Programm hat Kategorien (Tracks). Alles andere nach Art
+  // zusammenfassen; die Bezeichnungen im Fahrplan sind uneinheitlich („Workshop 50 Minutes“).
+  const TYPE_GROUPS = [
+    ['podcast', /podcast/i, 'Podcasts'],
+    ['workshop', /workshop/i, 'Workshops'],
+    ['meetup', /meet[- ]?up|treffen/i, L('Treffen', 'Meetups')],
+    ['games', /lan[- ]?party|turnier|tournament|brettspiel|board ?game (session|night)/i, L('Spiele und Sport', 'Games and sport')],
+    ['music', /performance|theater|concert|konzert|\bdj\b/i, L('Musik und Auftritte', 'Music and performances')],
+    ['talk', /talk|vortrag/i, L('Weitere Talks', 'Other talks')],
+    ['other', /^$/, L('Sonstiges / selbst organisiert', 'Other / self-organized')],
+  ];
+  const groupLabel = (key) => (TYPE_GROUPS.find(([k]) => k === key) || [])[2];
+  const groupIn = (text, keys) => (TYPE_GROUPS.find(([k, re]) => text && (!keys || keys.includes(k)) && re.test(text)) || [])[2];
+  // Reihenfolge: Track, von Hand geprüft (data/categories.js), Titel, Art, Kursablauf im Text.
+  // Der Titel zählt nur bei eindeutigen Wörtern: „Small Talk“ ist kein Vortrag. Er geht vor
+  // die Art, weil manche Treffen als „Workshop“ eingetragen sind.
+  const categoryOf = (e) => e.track
+    || groupLabel((window.EVENT_CATEGORIES || {})[shortOf(e.guid)])
+    || groupIn(e.title, ['workshop', 'meetup', 'games'])
+    || groupIn(e.type)
+    || groupLabel(/Workshop Itinerary/.test(e.description) ? 'workshop' : 'other');
+
+  // Hauptprogramm oder nicht: Nur kuratierte Events haben einen Track
+  const progOf = (e) => (e.track ? 'main' : 'side');
+
   // ---------------------------------------------------------------- Liste
-  const listState = { q: '', day: '', track: '', room: '', lang: '', mine: false, open: false };
+  const listState = { q: '', day: '', prog: '', track: '', room: '', lang: '', mine: false, open: false };
   function renderList() {
-    const sel = (key, label, all, options) => `
+    // options: [Wert, Text] oder [Gruppenname, [[Wert, Text], …]]
+    const sel = (key, label, all, options) => {
+      const option = ([v, l]) => `<option value="${esc(v)}" ${listState[key] === String(v) ? 'selected' : ''}>${esc(l)}</option>`;
+      return `
       <label class="flex min-w-0 flex-col gap-1">
         <span class="text-xs font-medium text-slate-500 dark:text-slate-400">${label}</span>
         <select data-filter="${key}" class="${inputCls} min-w-0 ${listState[key] ? '!border-orange-500 font-medium' : ''}">
           <option value="">${all}</option>
-          ${options.map(([v, l]) => `<option value="${esc(v)}" ${listState[key] === String(v) ? 'selected' : ''}>${esc(l)}</option>`).join('')}
+          ${options.map(([v, l]) => Array.isArray(l) ? `<optgroup label="${esc(v)}">${l.map(option).join('')}</optgroup>` : option([v, l])).join('')}
         </select>
       </label>`;
+    };
+    // Tracks gibt es nur im Hauptprogramm, alles andere steht nach Art darunter
+    const used = new Set(data.events.map(categoryOf));
+    const trackNames = [...new Set(data.tracks.map((t) => t.name).concat(data.events.map((e) => e.track).filter(Boolean)))];
+    const otherNames = TYPE_GROUPS.map(([, , l]) => l).filter((n) => used.has(n) && !trackNames.includes(n));
+    const categories = [['main', L('Hauptprogramm', 'Main programme'), trackNames], ['side', L('Außerhalb des Hauptprogramms', 'Outside the main programme'), otherNames]]
+      .filter(([p, , names]) => names.length && (!listState.prog || p === listState.prog)).map(([, l, names]) => [l, names.map((n) => [n, n])]);
     const langs = [...new Set(data.events.flatMap((e) => e.language.split(',').map((s) => s.trim()).filter(Boolean)))].sort();
     const nMore = ['track', 'room', 'lang'].filter((k) => listState[k]).length;
-    const anyFilter = nMore || listState.day || listState.mine || listState.q;
+    const anyFilter = nMore || listState.day || listState.prog || listState.mine || listState.q;
     const pill = (on, attrs, label) => `<button type="button" ${attrs} class="shrink-0 rounded-full border px-3 py-1.5 text-sm font-medium transition-colors ${on
       ? 'border-orange-500 bg-orange-500 text-white'
       : 'border-slate-200 text-slate-700 hover:border-slate-300 dark:border-ink-700 dark:text-slate-300'}">${label}</button>`;
@@ -1163,10 +1436,12 @@
         </div>
         <div class="mt-2 flex flex-wrap gap-1.5">
           ${dayPills}
+          ${pill(listState.prog === 'main', `data-action="list-prog" data-prog="main" aria-pressed="${listState.prog === 'main'}"`, L('Hauptprogramm', 'Main programme'))}
+          ${pill(listState.prog === 'side', `data-action="list-prog" data-prog="side" aria-pressed="${listState.prog === 'side'}"`, L('Weiteres Programm', 'Everything else'))}
           ${pill(listState.mine, 'data-action="list-mine"', `${icon('star', 'size-3.5 inline -mt-0.5')} ${L('Nur meine', 'Mine only')}`)}
         </div>
         <div class="${listState.open ? 'grid' : 'hidden'} mt-3 grid-cols-2 gap-2 sm:mt-2 sm:grid sm:grid-cols-3">
-          <div class="col-span-2 sm:col-span-1">${sel('track', 'Track', L('Alle Tracks', 'All tracks'), data.tracks.map((t) => [t.name, t.name]))}</div>
+          <div class="col-span-2 sm:col-span-1">${sel('track', L('Kategorie', 'Category'), L('Alle Kategorien', 'All categories'), categories)}</div>
           ${sel('room', L('Raum', 'Room'), L('Alle Räume', 'All rooms'), data.rooms.filter((r) => data.events.some((e) => e.col === r.name)).map((r) => [r.name, r.label || r.name]))}
           ${sel('lang', L('Sprache', 'Language'), L('Alle', 'All'), langs.map((l) => [l, l.toUpperCase()]))}
         </div>
@@ -1180,7 +1455,8 @@
     const terms = q ? q.split(/\s+/) : [];
     const res = data.events.filter((e) => {
       if (listState.day && String(e.day) !== listState.day) return false;
-      if (listState.track && e.track !== listState.track) return false;
+      if (listState.prog && progOf(e) !== listState.prog) return false;
+      if (listState.track && categoryOf(e) !== listState.track) return false;
       if (listState.room && e.col !== listState.room) return false;
       if (listState.lang && !e.language.split(',').map((s) => s.trim()).includes(listState.lang)) return false;
       if (listState.mine && !isSel(e.guid)) return false;
@@ -1190,7 +1466,7 @@
       }
       return true;
     });
-    const conflicts = conflictMap();
+    const states = myStates();
     const groups = data.days.map((d) => ({ d, list: res.filter((e) => e.day === d.index) })).filter((g) => g.list.length);
     const host = $('#list-results');
     if (!host) return;
@@ -1200,12 +1476,12 @@
         <section>
           <h2 class="sticky top-0 z-10 mt-2 bg-slate-50 px-3 py-1.5 text-sm font-semibold sm:px-5 dark:bg-ink-900">${esc(d.label)} <span class="font-normal text-slate-500">· ${L('Tag', 'Day')} ${d.index}</span></h2>
           <div class="divide-y divide-slate-100 dark:divide-ink-850">
-            ${list.map((e) => listRow(e, conflicts)).join('')}
+            ${list.map((e) => listRow(e, states)).join('')}
           </div>
         </section>`).join('')}
       ${res.length ? '' : `<div class="p-10 text-center text-slate-500">${L('Nichts gefunden.', 'Nothing found.')}</div>`}`;
   }
-  function listRow(e, conflicts) {
+  function listRow(e, states) {
     const sel = isSel(e.guid);
     const past = e.end < now();
     return `
@@ -1225,7 +1501,7 @@
             ${trackPill(e)}
             ${e.language ? `<span>${langLabel(e.language)}</span>` : ''}
             ${e.type && e.type !== 'Talk' ? `<span class="rounded bg-slate-100 px-1.5 py-0.5 dark:bg-ink-800">${esc(e.type)}</span>` : ''}
-            ${sel && conflicts[e.guid] ? `<span class="inline-flex items-center gap-1 font-semibold text-red-600 dark:text-red-400">${icon('alert', 'size-3.5')}${L('Überschneidung', 'Overlap')}</span>` : ''}
+            ${sel ? stateLabel(states[e.guid].st, 'text-xs') : ''}
             ${memberChips(e)}
           </div>
         </div>
@@ -1288,8 +1564,8 @@
     clearTimeout(autoTimer);
     resetting = true;
     try {
-      Object.keys(localStorage).filter((k) => k.startsWith('fahrplan40c3')).forEach((k) => localStorage.removeItem(k));
-      Object.keys(sessionStorage).filter((k) => k.startsWith('fahrplan40c3')).forEach((k) => sessionStorage.removeItem(k));
+      Object.keys(localStorage).filter((k) => k.startsWith(DEMO ? KEY_PREFIX : 'fahrplan40c3')).forEach((k) => localStorage.removeItem(k));
+      Object.keys(sessionStorage).filter((k) => k.startsWith(DEMO ? KEY_PREFIX : 'fahrplan40c3')).forEach((k) => sessionStorage.removeItem(k));
     } catch (e) { /* weiter */ }
     // Offline-Speicher nur mit Netz leeren – sonst ginge die Seite offline gar nicht mehr
     if (navigator.onLine && window.caches) {
@@ -1344,22 +1620,27 @@
   function renderMine() {
     const list = myEvents();
     const miss = missing();
-    const conflicts = conflictMap();
+    const states = myStates();
     const t = now();
+    const skipped = list.filter((e) => states[e.guid].st === 'skip');
 
     const daySections = data.days.map((d) => {
-      const ofDay = list.filter((e) => e.day === d.index);
-      if (!ofDay.length) return '';
+      const items = list.filter((e) => e.day === d.index);
+      if (!items.length) return '';
+      const active = items.filter((e) => !skipped.includes(e));
       // Mehrtägige zuerst und ohne Pausen/Wege: Sie laufen neben den Talks her
-      const long = ofDay.filter((e) => isLong(win(e)));
-      const items = ofDay.filter((e) => !isLong(win(e)));
-      const rows = long.map((e) => agendaItem(e, win(e), null, t));
-      items.forEach((e, i) => {
-        const w = win(e);
-        if (i > 0) {
-          const prev = items[i - 1];
-          const pw = win(prev);
-          const gap = Math.round((w.from - pw.to) / MIN);
+      const long = active.filter((e) => isLong(win(e)));
+      const units = planUnits(active.filter((e) => !isLong(win(e))), states);
+      const rows = long.map((e) => agendaItem(e, win(e), 'plain', t));
+      units.forEach((u, i) => {
+        const prevU = units[i - 1];
+        const gap = prevU ? Math.round((u.from - prevU.to) / MIN) : -1;
+        const free = () => gap >= 60 ? L(`${durLabel(gap)} frei`, `${durLabel(gap)} free`) : L(`${gap} min Pause`, `${gap} min break`);
+        if (gap >= 0 && (u.open || prevU.open)) {
+          // Der Weg hängt davon ab, welche Option es wird
+          if (gap > 0) rows.push(gapRow(gap >= 45 ? 'coffee' : 'arrow', L('mindestens ', 'at least ') + free(), 'text-slate-500 dark:text-slate-400'));
+        } else if (gap >= 0) {
+          const prev = prevU.items[0], e = u.items[0];
           const open = prev.open || e.open;   // Ort unbekannt → keine Aussage über den Weg
           const roomChange = open || prev.room !== e.room;
           const where = roomWhere(e.room);
@@ -1368,12 +1649,9 @@
           const way = roomChange ? VENUE.route(pA, pB) : null;   // null: Lage unbekannt
           const wayLink = way && way.min ? ` · <a href="${hashFor({ view: 'karte', o: pB.id, von: pA.id })}" class="underline underline-offset-2">${walkText(way.min)}</a>` : '';
           const move = open ? L('Ort noch offen', 'Location TBD') : `${L('Raumwechsel', 'Room change')} ${esc(prev.room)} → <strong>${esc(e.room)}</strong>${hall}${wayLink}`;
-          if (gap < 0) {
-            const change = roomChange ? move : `${L('im selben Raum', 'same room')} <strong>${esc(e.room)}</strong>`;
-            rows.push(gapRow('alert', L(`Überschneidung: ${-gap} min – entscheiden oder um <strong>${hm(w.from)}</strong> früher gehen · ${change}`, `Overlap: ${-gap} min – decide, or leave early at <strong>${hm(w.from)}</strong> · ${change}`), 'text-red-600 dark:text-red-400'));
-          } else if (gap > 0 || roomChange) {
+          if (gap > 0 || roomChange) {
             const txt = [];
-            if (gap > 0) txt.push(gap >= 60 ? L(`${durLabel(gap)} frei`, `${durLabel(gap)} free`) : L(`${gap} min Pause`, `${gap} min break`));
+            if (gap > 0) txt.push(free());
             if (roomChange) txt.push(move);
             // Lage bekannt: Weg plus etwas Luft. Sonst pauschal unter 10 Minuten.
             const tight = roomChange && !open && gap < (way ? way.min + WALK_SPARE : 10);
@@ -1382,14 +1660,17 @@
             rows.push(gapRow('arrow', L('Direkt im selben Raum weiter', 'Straight on in the same room'), 'text-slate-500 dark:text-slate-400'));
           }
         }
-        rows.push(agendaItem(e, w, conflicts[e.guid], t));
+        rows.push(u.open ? openSlot(u, states, t) : agendaItem(u.items[0], win(u.items[0]), states[u.items[0].guid].st, t) + altList(u, t));
       });
-      const span = items.length ? `${hm(win(items[0]).from)}–${hm(Math.max(...items.map((e) => win(e).to)))}` : `${hm(win(long[0]).from)}–${endHm(win(long[0]).from, win(long[0]).to)}`;
+      const out = skipped.filter((e) => e.day === d.index);
+      if (out.length) rows.push(`<li class="pt-2 text-xs font-semibold text-slate-500 dark:text-slate-400">${L('Übersprungen', 'Skipped')}</li>`, ...out.map((e) => agendaItem(e, win(e), 'skip', t)));
+      const span = units.length ? ` · ${hm(units[0].from)}–${hm(Math.max(...units.map((u) => u.to)))}`
+        : long.length ? ` · ${hm(win(long[0]).from)}–${endHm(win(long[0]).from, win(long[0]).to)}` : '';
       return `
         <section class="mt-6">
           <div class="mb-2 flex items-baseline gap-2">
             <h2 class="text-lg font-bold">${esc(d.label)}</h2>
-            <span class="text-sm text-slate-500 dark:text-slate-400">${L('Tag', 'Day')} ${d.index} · ${ofDay.length} Talk${ofDay.length > 1 ? 's' : ''} · ${span}</span>
+            <span class="text-sm text-slate-500 dark:text-slate-400">${L('Tag', 'Day')} ${d.index} · ${items.length} Talk${items.length > 1 ? 's' : ''}${span}</span>
           </div>
           <ol class="relative space-y-1.5">${rows.join('')}</ol>
         </section>`;
@@ -1443,7 +1724,40 @@
   function gapRow(ic, html, cls) {
     return `<li class="flex items-start gap-2 py-1 pr-2 pl-[4.5rem] text-xs leading-snug ${cls}">${icon(ic, 'size-3.5 mt-px shrink-0')}<span>${html}</span></li>`;
   }
-  function agendaItem(e, w, conf, t) {
+  // Block mit mehreren Talks zur selben Zeit, noch nicht entschieden
+  function openSlot(u, states, t) {
+    const n = u.items.length;
+    let hint = L('Alles gemerkt. Leg dich fest, wann du willst.', 'All saved. Pick one whenever you like.');
+    if (n === 1) hint = `${L('Gleichzeitig mit', 'At the same time as')}: ${states[u.items[0].guid].conf.map((c) => esc(c.title)).join(', ')}`;
+    if (n === 2) {
+      const [a, b] = u.items.map(win);
+      if (b.from > a.from && b.to > a.to) {
+        hint += ' ' + L(`Oder beide sehen: den ersten um <strong>${hm(b.from)}</strong> verlassen (${Math.round((a.to - b.from) / MIN)} min früher).`, `Or see both: leave the first at <strong>${hm(b.from)}</strong> (${Math.round((a.to - b.from) / MIN)} min early).`);
+      }
+    }
+    return `
+      <li class="rounded-2xl border-2 border-dashed border-orange-300 p-2 dark:border-orange-500/40" data-slot>
+        <div class="px-1 pb-2">
+          <div class="text-sm font-semibold tabular-nums">${hm(u.from)}–${hm(u.to)} · ${n} ${n === 1 ? L('Option', 'option') : L('Optionen', 'options')}</div>
+          <p class="text-xs text-slate-500 dark:text-slate-400">${hint}</p>
+        </div>
+        <ol class="space-y-1.5">${u.items.map((e) => agendaItem(e, win(e), 'open', t)).join('')}</ol>
+      </li>`;
+  }
+  // Alternativen unter dem festgelegten Talk, zugeklappt
+  const altOpen = new Set();   // guid des festgelegten Talks
+  function altList(u, t) {
+    const n = u.alts.length;
+    if (!n) return '';
+    const guid = u.items[0].guid, open = altOpen.has(guid);
+    return `
+      <li class="pl-4">
+        <button type="button" data-action="alts" data-guid="${esc(guid)}" aria-expanded="${open}" class="no-print inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-ink-850">
+          <span class="transition-transform ${open ? 'rotate-180' : ''}">${icon('chevron', 'size-3.5')}</span>${n} ${n === 1 ? L('Alternative', 'alternative') : L('Alternativen', 'alternatives')}</button>
+        ${open ? `<ol class="mt-1 space-y-1.5">${u.alts.map((e) => agendaItem(e, win(e), 'alt', t)).join('')}</ol>` : ''}
+      </li>`;
+  }
+  function agendaItem(e, w, st, t) {
     const state = t >= w.to ? 'past' : t >= w.from ? 'now' : 'future';
     const note = store.sel[e.code]?.note;
     const ch = changedInfo(e);
@@ -1451,7 +1765,7 @@
       <li class="${state === 'past' ? 'opacity-55' : ''}">
         <div role="button" tabindex="0" data-open="${esc(e.guid)}"
           class="flex cursor-pointer items-stretch gap-3 rounded-xl border bg-white p-3 shadow-xs transition-shadow hover:shadow-md dark:bg-ink-900
-          ${state === 'now' ? 'border-red-500 ring-1 ring-red-500' : conf ? 'border-red-300 dark:border-red-500/50' : 'border-slate-200 dark:border-ink-800'}">
+          ${state === 'now' && st !== 'alt' && st !== 'skip' ? 'border-red-500 ring-1 ring-red-500' : st === 'alt' || st === 'skip' ? 'border-dashed border-slate-300 dark:border-ink-700' : 'border-slate-200 dark:border-ink-800'}">
           <div class="w-14 shrink-0 text-sm tabular-nums leading-tight">
             <div class="text-[10px] font-semibold uppercase tracking-wide text-emerald-600 dark:text-emerald-400">${L('komme', 'arrive')}</div>
             <div class="font-bold">${hm(w.from)}</div>
@@ -1470,11 +1784,12 @@
               <span>Talk ${hm(e.start)}–${endHm(e.start, e.end)}</span>${isLong(w) ? `<span>${L('mehrtägig, zählt nicht als Zeit im Saal', 'several days, not counted as time in the hall')}</span>` : ''}
               ${w.partial ? `<span class="font-medium text-orange-600 dark:text-orange-400">${L(`nur ${durLabel(Math.round((w.to - w.from) / MIN))} von ${durLabel(e.dur)}`, `only ${durLabel(Math.round((w.to - w.from) / MIN))} of ${durLabel(e.dur)}`)}</span>` : ''}
               ${trackPill(e)}
-              ${conf ? `<span class="inline-flex items-center gap-1 font-semibold text-red-600 dark:text-red-400">${icon('alert', 'size-3.5')}${L('überschneidet', 'overlaps')}: ${conf.map((c) => esc(c.title)).join(', ')}</span>` : ''}
+              ${st === 'open' ? '' : stateLabel(st, 'text-xs')}
               ${ch ? `<span class="font-semibold text-sky-600 dark:text-sky-400">${L('geändert', 'changed')}: ${esc(ch)}</span>` : ''}
               ${memberChips(e)}
             </div>
             ${note ? `<p class="mt-1.5 rounded-lg bg-slate-50 px-2 py-1 text-sm whitespace-pre-line dark:bg-ink-850">${esc(note)}</p>` : ''}
+            ${st === 'open' || st === 'alt' || st === 'skip' ? `<div class="mt-2">${pickButton(e, st)}</div>` : ''}
           </div>
           ${toggleButton(e)}
         </div>
@@ -1517,7 +1832,7 @@
   // Nächster Talk aus dem eigenen Plan mit seinem Ort (mehrtägige Events zählen nicht)
   function mapNext() {
     const t = now();
-    const e = myEvents().find((x) => { const w = win(x); return w.from > t && !isLong(w); });
+    const e = goingEvents().find((x) => { const w = win(x); return w.from > t && !isLong(w); });
     return e ? { e, w: win(e), t, place: e.open ? null : VENUE.find(e.room) } : null;
   }
   // Ring und Uhrzeit am Raum des nächsten Talks
@@ -1727,22 +2042,12 @@
   const STAT_ROOMS = 10;  // längere Raumlisten: Rest zusammenfassen
   const STAT_BREAK = 15;  // ab so vielen Minuten Lücke gilt es als Pause
 
-  // Nur das kuratierte Programm hat Kategorien (Tracks). Alles andere nach Art
-  // zusammenfassen; die Bezeichnungen im Fahrplan sind uneinheitlich („Workshop 50 Minutes“).
-  const STAT_TYPES = [
-    [/podcast/i, 'Podcasts'],
-    [/workshop/i, 'Workshops'],
-    [/meet-?up|treffen/i, L('Treffen', 'Meetups')],
-    [/performance|theater|concert|konzert|\bdj\b/i, L('Musik und Auftritte', 'Music and performances')],
-    [/talk|vortrag/i, L('Weitere Talks', 'Other talks')],
-  ];
-  const statCategory = (e) => e.track || (STAT_TYPES.find(([re]) => re.test(e.type)) || [])[1] || L('Sonstiges / selbst organisiert', 'Other / self-organized');
-
   // Zahlen zu einer Auswahl. until = Zeitpunkt, nach dem nichts mehr zählt.
   function planStats(until = Infinity) {
-    const mine = myEvents();
-    const nLong = mine.filter((e) => isLong(win(e))).length;
-    const items = mine.filter((e) => !isLong(win(e))).map((e) => { const w = win(e); return { e, from: w.from, to: Math.min(w.to, until) }; })
+    const states = myStates();
+    const going = goingEvents();
+    const nLong = going.filter((e) => isLong(win(e))).length;
+    const items = going.filter((e) => !isLong(win(e))).map((e) => { const w = win(e); return { e, from: w.from, to: Math.min(w.to, until) }; })
       .filter((x) => x.to > x.from);
     const mins = (x) => (x.to - x.from) / MIN;
     const sum = (key) => {
@@ -1769,16 +2074,21 @@
     const walk = { min: 0, n: 0, unknown: 0 };
     items.forEach((x, i) => {
       const p = items[i - 1];
-      if (!p || p.e.day !== x.e.day || (p.e.room === x.e.room && !x.e.open)) return;
+      if (!p || states[p.e.guid].st === 'open' || states[x.e.guid].st === 'open') return;   // Weg steht noch nicht fest
+      if (p.e.day !== x.e.day || (p.e.room === x.e.room && !x.e.open)) return;
       const way = p.e.open || x.e.open ? null : VENUE.route(VENUE.find(p.e.room), VENUE.find(x.e.room));
       if (!way) walk.unknown++;
       else if (way.min) { walk.min += way.min; walk.n++; }
     });
+    // Gemerkt: auch Alternativen und Übersprungenes. Offen: Zeiten ohne Entscheidung
+    const saved = myEvents().filter((e) => win(e).from < until && !isLong(win(e)));
+    const active = saved.filter((e) => states[e.guid].st !== 'skip');
+    const open = data.days.flatMap((d) => planUnits(active.filter((e) => e.day === d.index), states)).filter((u) => u.open).length;
     // Gemeinsam heißt: gleicher Talk und zur selben Zeit im Saal
     const buddies = Object.entries(members).map(([pk, m]) => {
       const r = { pk, name: m.name, gid: m.gid, n: 0, min: 0 };
       items.forEach((x) => {
-        if (!m.sel[x.e.code]) return;
+        if (!m.sel[x.e.code] || statesOf(m.sel)[x.e.guid]?.st === 'alt') return;
         const w = winOf(x.e, m.sel[x.e.code]);
         const both = (Math.min(w.to, x.to) - Math.max(w.from, x.from)) / MIN;
         if (both > 0) { r.n++; r.min += both; }
@@ -1786,8 +2096,8 @@
       return r;
     }).sort((a, b) => b.n - a.n || b.min - a.min || a.name.localeCompare(b.name, LANG));
     return {
-      n: items.length, nLong, total, overlap: total - real, longest, walk, buddies,
-      tracks: sum(statCategory), rooms: sum((e) => e.open ? '' : e.room), days: sum((e) => e.day), langs: sum((e) => langLabel(e.language)),
+      n: items.length, nLong, saved: saved.length, open, total, real, longest, walk, buddies,
+      tracks: sum(categoryOf), rooms: sum((e) => e.open ? '' : e.room), days: sum((e) => e.day), langs: sum((e) => langLabel(e.language)),
     };
   }
 
@@ -1852,9 +2162,11 @@
             sub: [b.n ? L(`${minText(b.min)} zusammen`, `${minText(b.min)} together`) : L('noch nichts gemeinsam', 'nothing in common yet'), gs.list.length > 1 && gById(b.gid) ? esc(gLabel(gById(b.gid))) : ''].filter(Boolean).join(' · '),
           })), buddyTop);
       body = `
-        <div class="mt-4 grid grid-cols-2 gap-2 lg:grid-cols-4">
-          ${tile(L('Zeit in Talks', 'Time in talks'), durLabel(Math.round(s.total)), minText(s.total) + (s.overlap >= 1 ? L(`, davon ${minText(s.overlap)} doppelt belegt`, `, ${minText(s.overlap)} of it double-booked`) : ''))}
-          ${tile('Talks', s.n, L(`im Schnitt ${minText(s.total / s.n)}`, `${minText(s.total / s.n)} on average`))}
+        <div class="mt-4 grid grid-cols-2 gap-2 lg:grid-cols-3">
+          ${tile(L('Zeit in Talks', 'Time in talks'), durLabel(Math.round(s.total)), minText(s.total))}
+          ${tile(L('Im Saal', 'In the hall'), durLabel(Math.round(s.real)), s.total - s.real >= 1 ? L(`${minText(s.total - s.real)} doppelt belegt, hier nur einmal gezählt`, `${minText(s.total - s.real)} double-booked, counted once here`) : L('nichts doppelt belegt', 'nothing double-booked'))}
+          ${tile('Talks', s.n, L(`im Schnitt ${minText(s.total / s.n)}`, `${minText(s.total / s.n)} on average`) + (s.saved > s.n ? L(`, ${s.saved} gemerkt`, `, ${s.saved} saved`) : ''))}
+          ${tile(L('Noch offen', 'Still open'), s.open, s.open === 1 ? L('Zeit ohne Entscheidung', 'slot without a pick') : L('Zeiten ohne Entscheidung', 'slots without a pick'))}
           ${tile(L('Zu Fuß unterwegs', 'Walking'), w.n || !w.unknown ? `${w.n ? L('ca. ', 'approx. ') : ''}${durLabel(w.min)}` : '–', L(`${w.n} ${w.n === 1 ? 'Weg' : 'Wege'} zwischen Räumen`, `${w.n} ${w.n === 1 ? 'walk' : 'walks'} between rooms`) + (w.unknown ? L(`, ${w.unknown} unbekannt`, `, ${w.unknown} unknown`) : ''))}
           ${tile(L('Längste Strecke am Stück', 'Longest stretch'), durLabel(Math.round((s.longest.to - s.longest.from) / MIN)), L(`ohne ${STAT_BREAK} min Pause, ${esc(data.days.find((d) => s.longest.from < d.end)?.weekday || '')} ab ${hm(s.longest.from)}`, `without a ${STAT_BREAK} min break, ${esc(data.days.find((d) => s.longest.from < d.end)?.weekday || '')} from ${hm(s.longest.from)}`))}
         </div>
@@ -1869,7 +2181,7 @@
             ${s.langs.length > 1 ? block(L('Minuten pro Sprache', 'Minutes per language'), '', minBars(s.langs, (r) => esc(r.key || L('Ohne Angabe', 'Not specified')))) : ''}
           </div>
         </div>
-        <p class="mt-4 text-xs ${muted}">${L('Gezählt wird nach deinen Komme- und Gehe-Zeiten. Überschneiden sich Talks, zählt jeder für sich. Wegzeiten sind geschätzt.', 'Counted using your arrive and leave times. If talks overlap, each one counts in full. Walking times are estimates.')}</p>`;
+        <p class="mt-4 text-xs ${muted}">${L('Gezählt wird nach deinen Komme- und Gehe-Zeiten. Hast du dich festgelegt, zählen die Alternativen nicht mit. Solange eine Zeit offen ist, zählt jede Option für sich, aber ohne Wege. Wegzeiten sind geschätzt.', 'Counted using your arrive and leave times. Once you pick a talk, its alternatives do not count. While a slot is open, every option counts in full, but without walks. Walking times are estimates.')}</p>`;
     }
     if (s.nLong) body += `<p class="mt-2 text-xs ${muted}">${L(`${s.nLong === 1 ? 'Ein mehrtägiges Event ist' : `${s.nLong} mehrtägige Events sind`} nicht mitgezählt.`, `${s.nLong === 1 ? 'One event lasting several days is' : `${s.nLong} events lasting several days are`} not counted.`)}</p>`;
     const chip = (past, label) => `<button type="button" data-action="stat-range" data-past="${past ? 1 : ''}" aria-pressed="${statPast === past}" class="rounded-full border px-3 py-1 text-sm font-medium transition-colors ${statPast === past
@@ -1940,7 +2252,8 @@
     if (!e) { root.innerHTML = ''; document.body.style.overflow = ''; return; }
     const sel = isSel(e.guid);
     const w = win(e);
-    const conf = sel && conflictMap()[e.guid];
+    const states = sel ? myStates() : {};
+    const { st = '', conf = [] } = states[e.guid] || {};
     const day = data.days.find((d) => d.index === e.day);
     const s = store.sel[e.code] || {};
     const ch = changedInfo(e);
@@ -1972,8 +2285,8 @@
               <div class="flex items-center gap-3">
                 ${toggleButton(e, 'lg')}
                 <div class="min-w-0 flex-1">
-                  <div class="font-semibold">${sel ? L('In meinem Fahrplan', 'In my schedule') : L('Nicht in meinem Fahrplan', 'Not in my schedule')}</div>
-                  <div class="text-sm text-slate-600 dark:text-slate-400">${sel ? L(`Ich komme ${hm(w.from)} und gehe ${endHm(w.from, w.to)}`, `I arrive ${hm(w.from)} and leave ${endHm(w.from, w.to)}`) : L('Tippe auf +, um den Talk zu übernehmen.', 'Tap + to add this talk.')}</div>
+                  <div class="font-semibold">${sel ? { open: L('Gemerkt – noch offen', 'Saved – still open'), pick: L('Festgelegt', 'Picked'), alt: L('Als Alternative gemerkt', 'Saved as an alternative'), skip: L('Übersprungen', 'Skipped') }[st] || L('In meinem Fahrplan', 'In my schedule') : L('Nicht in meinem Fahrplan', 'Not in my schedule')}</div>
+                  <div class="text-sm text-slate-600 dark:text-slate-400">${st === 'alt' ? L('Du hast dich für einen anderen Talk entschieden.', 'You picked another talk.') : st === 'skip' ? L('Bleibt gemerkt, zählt aber nicht mit.', 'Still saved, but not counted.') : sel ? L(`Ich komme ${hm(w.from)} und gehe ${endHm(w.from, w.to)}`, `I arrive ${hm(w.from)} and leave ${endHm(w.from, w.to)}`) : L('Tippe auf +, um den Talk zu übernehmen.', 'Tap + to add this talk.')}</div>
                 </div>
               </div>
               ${sel ? `
@@ -1989,7 +2302,11 @@
               <label class="mt-3 block text-xs font-medium text-slate-600 dark:text-slate-400">${L('Notiz', 'Note')}
                 <textarea data-field="note" rows="2" placeholder="${L('z. B. früh da sein, Fragen, mit wem …', 'e.g. be early, questions, with whom …')}" class="${inputCls} mt-1">${esc(s.note || '')}</textarea>
               </label>
-              ${conf ? `<div class="mt-3 flex items-start gap-2 text-sm text-red-600 dark:text-red-400">${icon('alert', 'size-4 mt-0.5')}<div>${L('Überschneidet sich mit', 'Overlaps with')}: ${conf.map((c) => `<button type="button" data-open="${esc(c.guid)}" class="font-semibold underline underline-offset-2">${esc(c.title)}</button> (${hm(win(c).from)}–${hm(win(c).to)}, ${esc(c.room)})`).join(', ')}</div></div>` : ''}
+              ${conf.length ? `<div class="mt-3 border-t border-orange-200 pt-3 text-sm dark:border-orange-500/30">
+                <div class="font-medium">${L('Zur selben Zeit gemerkt', 'Also saved for this time')}:</div>
+                <ul class="mt-1 space-y-1">${conf.map((c) => `<li><button type="button" data-open="${esc(c.guid)}" class="text-left font-semibold underline underline-offset-2">${esc(c.title)}</button> <span class="text-slate-600 dark:text-slate-400">(${hm(win(c).from)}–${hm(win(c).to)}, ${esc(c.room)})</span> ${states[c.guid].st === 'pick' ? stateLabel('pick', 'text-xs') : ''}</li>`).join('')}</ul>
+                <div class="mt-2">${pickButton(e, st)}</div></div>` : ''}
+              ${st === 'skip' ? `<div class="mt-3">${pickButton(e, st)}</div>` : ''}
               ${ch ? `<div class="mt-3 flex items-center gap-2 text-sm text-sky-700 dark:text-sky-300">${icon('refresh', 'size-4')}<span class="flex-1">${L('Geändert seit dem Hinzufügen', 'Changed since you added it')}: ${esc(ch)}</span><button type="button" data-action="ack-one" class="underline">OK</button></div>` : ''}
               ` : ''}
             </div>
@@ -1997,7 +2314,7 @@
             ${hasGroup() && othersFor(e).length ? `
             <div class="mt-4">
               <h3 class="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">${gs.list.length > 1 ? L('Aus deinen Gruppen dabei', 'From your groups') : L('Aus deiner Gruppe dabei', 'From your group')}</h3>
-              <div class="mt-2 flex flex-wrap gap-2">${othersFor(e).map((o) => `<span class="inline-flex items-center gap-1.5 text-sm"><span class="grid size-6 place-items-center rounded-full text-[10px] font-semibold text-white" style="background:${memberColor(o.pk)}">${esc(initials(o.name))}</span>${esc(o.name)} <span class="text-xs tabular-nums text-slate-500">${hm(o.w.from)}–${hm(o.w.to)}</span></span>`).join('')}</div>
+              <div class="mt-2 flex flex-wrap gap-2">${othersFor(e).map((o) => `<span class="inline-flex items-center gap-1.5 text-sm"><span class="grid size-6 place-items-center rounded-full text-[10px] font-semibold text-white" style="background:${memberColor(o.pk)}">${esc(initials(o.name))}</span>${esc(o.name)} <span class="text-xs tabular-nums text-slate-500">${hm(o.w.from)}–${hm(o.w.to)}${o.maybe ? ` · ${L('vielleicht', 'maybe')}` : ''}</span></span>`).join('')}</div>
             </div>` : ''}
 
             ${e.persons.length ? `
@@ -2063,7 +2380,7 @@
         end: e ? new Date(e.end).toISOString() : null,
         arrive: w ? hm(w.from) : null, leave: w ? hm(w.to) : null,
         arriveOffset: w ? w.a : (s.a || 0), leaveOffset: w ? w.l : (s.l ?? null),
-        note: s.note || '',
+        note: s.note || '', picked: !!s.pick, skipped: !!s.skip,
       };
     }).sort((a, b) => String(a.start).localeCompare(String(b.start)));
     return {
@@ -2099,7 +2416,7 @@
     let unknown = 0;
     for (const it of items) {
       const ref = typeof it === 'string' ? { guid: it, code: it } : (it || {});
-      const e = data.byGuid[ref.guid] || data.byCode[ref.code] || data.byGuid[ref.id] || data.byCode[ref.id];
+      const e = data.byGuid[ref.guid] || data.byCode[ref.code] || data.byOldCode[ref.code] || data.byGuid[ref.id] || data.byCode[ref.id];
       if (!e) {
         const code = typeof ref.code === 'string' && /^[A-Za-z0-9_-]+$/.test(ref.code) ? ref.code : null;
         if (code) out[code] = { a: 0, l: null, note: typeof ref.note === 'string' ? ref.note : '' };
@@ -2113,6 +2430,8 @@
       a = clamp(Math.round(a || 0), 0, e.dur);
       l = clamp(Math.round(l === null ? e.dur : l), a, e.dur);
       out[e.code] = snapshot(e, { a, l, note: typeof ref.note === 'string' ? ref.note : '' });
+      if (ref.picked === true || ref.pick === true) out[e.code].pick = true;
+      if (ref.skipped === true || ref.skip === true) out[e.code].skip = true;
     }
     return { sel: out, count: Object.keys(out).length, unknown, settings: obj && obj.settings };
   }
@@ -2174,8 +2493,8 @@
   // kann nicht erkennen, dass man auch in Gruppe B ist.
   // Der Gruppenschlüssel aus dem Einladungslink (#/mein?g=<hex>&gn=<Name>) wird
   // in localStorage gemerkt und aus der Adresse entfernt.
-  const GROUPS_KEY = 'fahrplan40c3:groups';
-  const OLD_GROUP_KEY = 'fahrplan40c3:group';   // bis Version 57: genau eine Gruppe
+  const GROUPS_KEY = KEY_PREFIX + 'groups';
+  const OLD_GROUP_KEY = KEY_PREFIX + 'group';   // bis Version 57: genau eine Gruppe
   const groupUi = { busy: '', error: '', saving: false };
   const MEMBER_COLORS = ['#8b5cf6', '#0ea5e9', '#10b981', '#f43f5e', '#f59e0b', '#6366f1', '#14b8a6', '#ec4899'];
   let groupInUrl = false; // nur wenn localStorage nicht geht
@@ -2267,6 +2586,7 @@
   const memberColor = (pk) => MEMBER_COLORS[(parseInt(String(pk).slice(0, 6), 16) || 0) % MEMBER_COLORS.length];
   const initials = (name) => String(name || '?').trim().split(/\s+/).map((w) => w[0]).join('').slice(0, 2).toUpperCase() || '?';
   function groupLib() {
+    if (DEMO) return Promise.reject(new Error(L('Demo: Gruppen werden hier nicht abgeglichen', 'Demo: groups are not synced here')));
     if (window.FahrplanGroup) return Promise.resolve(window.FahrplanGroup);
     return new Promise((resolve, reject) => {
       const t = setTimeout(() => reject(new Error(L('Gruppenfunktion konnte nicht geladen werden', 'Group feature could not be loaded'))), 8000);
@@ -2288,6 +2608,26 @@
     } finally { groupUi.busy = ''; rerender(); }
   }
 
+  // Beim ersten Aufruf mit ?demo=1 Gruppe und Plan anlegen; danach gilt, was man geändert hat
+  async function seedDemo(sel) {
+    if (hasGroup()) return sel;
+    await new Promise((resolve, reject) => {
+      const el = document.createElement('script');
+      el.src = 'data/demo.js?v=' + encodeURIComponent(window.APP_VERSION || '0');
+      el.onload = resolve; el.onerror = reject;
+      document.head.appendChild(el);
+    });
+    const D = window.DEMO;
+    const toSel = (p) => Object.fromEntries(p.talks.map((x) => /^(\w+)([!-]?)$/.exec(x)).filter((m) => data.byCode[m[1]])
+      .map(([, c, f]) => [c, snapshot(data.byCode[c], Object.assign({ note: (p.notes || {})[c] || '' }, f === '!' && { pick: true }, f === '-' && { skip: true }))]));
+    const at = Math.floor(Date.now() / 1000);
+    gs.me.name = D.me.name;
+    gs.list = [{ id: 'demo', skHex: '0'.repeat(64), label: D.label, name: D.me.name, lastLoad: { answered: 1, total: 1, at: Date.now(), count: D.members.length },
+      members: Object.fromEntries(D.members.map((m, i) => [String(i + 1).padStart(6, '0').padEnd(64, '0'), { name: m.name, p: '1' + selKey(toSel(m)), created_at: at }])) }];
+    saveGroups();
+    return sel || toSel(D.me);
+  }
+
   // Mitglieder aller Gruppen aus dem Cache entpacken (ohne mich selbst)
   async function setMembers() {
     const next = {};
@@ -2296,7 +2636,7 @@
         if (pk === g.mePk) continue;
         let sel = {};
         try { sel = m.p ? await decodeP(m.p) : {}; } catch (e) { sel = {}; }
-        next[pk] = { name: m.name || L('Unbekannt', 'Unknown'), created_at: m.created_at, sel, gid: g.id };
+        next[pk] = { name: m.name || L('Unbekannt', 'Unknown'), created_at: m.created_at, sel: withoutSkipped(sel), gid: g.id };
       }
     }
     members = next;
@@ -2304,7 +2644,7 @@
   // Wer aus den Gruppen (außer mir) hat diesen Talk gewählt?
   function othersFor(e) {
     return Object.entries(members).filter(([, m]) => m.sel[e.code])
-      .map(([pk, m]) => ({ pk, name: m.name, w: winOf(e, m.sel[e.code]) }))
+      .map(([pk, m]) => ({ pk, name: m.name, w: winOf(e, m.sel[e.code]), maybe: isMaybe(statesOf(m.sel)[e.guid]) }))
       .sort((a, b) => a.name.localeCompare(b.name, LANG));
   }
   function memberChips(e, size = 'sm') {
@@ -2312,7 +2652,7 @@
     const list = othersFor(e);
     if (!list.length) return '';
     const cls = size === 'lg' ? 'h-6 px-2 text-xs' : 'h-4 min-w-4 px-1 text-[10px]';
-    return `<span class="inline-flex flex-wrap gap-0.5">${list.map((o) => `<span class="${cls} inline-flex items-center justify-center rounded-full font-semibold leading-none text-white" style="background:${memberColor(o.pk)}" title="${esc(o.name)}: ${hm(o.w.from)}–${hm(o.w.to)}">${esc(size === 'lg' ? o.name : initials(o.name))}</span>`).join('')}</span>`;
+    return `<span class="inline-flex flex-wrap gap-0.5">${list.map((o) => `<span class="${cls} inline-flex items-center justify-center rounded-full font-semibold leading-none ${o.maybe ? 'border border-dashed text-slate-700 dark:text-slate-200' : 'text-white'}" style="${o.maybe ? 'border-color' : 'background'}:${memberColor(o.pk)}" title="${esc(o.name)}${o.maybe ? ` (${L('vielleicht', 'maybe')})` : ''}: ${hm(o.w.from)}–${hm(o.w.to)}">${esc(size === 'lg' ? o.name : initials(o.name))}${o.maybe ? '?' : ''}</span>`).join('')}</span>`;
   }
 
   // Name abfragen (Dialog mit Eingabefeld)
@@ -2504,7 +2844,7 @@
   const SYNC_MS = 60 * 1000;
   let syncing = false;
   async function groupSync() {
-    if (!hasGroup() || syncing || groupUi.busy || groupUi.saving || !navigator.onLine || document.visibilityState !== 'visible') return;
+    if (DEMO || !hasGroup() || syncing || groupUi.busy || groupUi.saving || !navigator.onLine || document.visibilityState !== 'visible') return;
     if ($('#dialog-root').innerHTML) return;
     syncing = true;
     const before = {};
@@ -2601,8 +2941,8 @@
   function merge3(base, mine, theirs) {
     const out = Object.assign({}, theirs);
     const codes = new Set([...Object.keys(base), ...Object.keys(mine)]);
-    // nur was der Mensch einstellt (Komme/Gehe/Notiz), nicht abgeleitete Felder wie dur
-    const norm = (x) => x ? [x.a ?? null, x.l ?? null, x.note || ''] : null;
+    // nur was der Mensch einstellt (Komme/Gehe/Notiz/festgelegt/übersprungen), nicht abgeleitete Felder wie dur
+    const norm = (x) => x ? [x.a ?? null, x.l ?? null, x.note || '', !!x.pick, !!x.skip] : null;
     const same = (a, b) => JSON.stringify(norm(a)) === JSON.stringify(norm(b));
     for (const c of codes) {
       const inBase = c in base, inMine = c in mine;
@@ -2690,6 +3030,7 @@
   }
   async function showInvite(g, fresh) {
     if (!g) return;
+    if (DEMO) { toast(L('Demo: Einladen geht hier nicht', 'Demo: inviting is not possible here'), 'warn'); return; }
     const url = inviteUrl(g);
     const c = await askChoice(fresh ? L(`Gruppe „${gLabel(g)}“ erstellt`, `Group “${gLabel(g)}” created`) : L(`Zu „${gLabel(g)}“ einladen`, `Invite to “${gLabel(g)}”`),
       `${L('Schicke diesen Link an deine Gruppe. Wer ihn öffnet, gibt sich einen Namen und teilt dann seinen eigenen Plan. Jede Person kann nur ihren eigenen Plan ändern – aber alle mit dem Link können alle Pläne dieser Gruppe lesen.', 'Send this link to your group. Whoever opens it picks a name and then shares their own plan. Each person can only change their own plan – but everyone with the link can read all plans of this group.')}
@@ -2939,31 +3280,33 @@
   const gpAll = new Set();    // … davon mit allen weiteren Talks statt nur zwei
   let gpScope = 'all';        // welche Gruppe im Gesamtplan: 'all' oder die id einer Gruppe
   const personEvents = (p) => Object.keys(p.sel).map((c) => data.byCode[c]).filter(Boolean)
-    .map((e) => ({ e, w: winOf(e, p.sel[e.code]) })).sort((a, b) => a.w.from - b.w.from);
+    .map((e) => ({ e, w: winOf(e, p.sel[e.code]), st: statesOf(p.sel)[e.guid].st })).sort((a, b) => a.w.from - b.w.from);
+  const maybeText = () => ` <span class="text-xs font-normal text-slate-500 dark:text-slate-400">(${L('vielleicht', 'maybe')})</span>`;
   const personChip = (p, extra = '') => `<span class="inline-flex items-center gap-1 rounded-full py-0.5 pr-2 pl-0.5 text-xs font-semibold text-white" style="background:${memberColor(p.pk)}" ${extra}><span class="grid size-5 place-items-center rounded-full bg-white/25 text-[10px]">${esc(initials(p.name))}</span>${esc(p.me ? `${p.name} (${L('du', 'you')})` : p.name)}</span>`;
   // Eine Person: wo sie gerade ist oder als Nächstes hingeht. Antippen klappt die
   // weiteren Talks auf. Für Gesamtplan und „Mein Fahrplan“. label: Name der Gruppe,
   // canRemove: mit „Aus der Gruppe löschen“ (nur im Gesamtplan)
   function personRow(p, t, label = '', canRemove = false) {
     const list = personEvents(p);
-    const running = list.filter((x) => t >= x.w.from && t < x.w.to);
+    const going = list.filter((x) => x.st !== 'alt');
+    const running = going.filter((x) => t >= x.w.from && t < x.w.to);
     const cur = running.find((x) => !isLong(x.w)) || running[0];   // mehrtägige nur, wenn sonst nichts läuft
-    const next = list.find((x) => x.w.from > t);
+    const next = going.find((x) => x.w.from > t);
     // Kopf: Wann + Raum, darunter der Titel (einzeilig). Auf dem Handy steht die
     // Statistik neben dem Namen, ab sm rechts in derselben Zeile.
     const muted = 'text-slate-500 dark:text-slate-400';
     const hall = (e) => { const at = roomWhere(e.room); return at ? ` <span class="${muted}">${esc(at)}</span>` : ''; };
     const line = cur
-      ? `<span class="font-semibold text-red-600 dark:text-red-400">${L('jetzt', 'now')}</span> · <strong>${esc(cur.e.room)}</strong>${hall(cur.e)} <span class="${muted}">${L('bis', 'until')} ${endHm(cur.w.from, cur.w.to)}</span>
+      ? `<span class="font-semibold text-red-600 dark:text-red-400">${L('jetzt', 'now')}</span> · <strong>${esc(cur.e.room)}</strong>${hall(cur.e)}${cur.st === 'open' ? maybeText() : ''} <span class="${muted}">${L('bis', 'until')} ${endHm(cur.w.from, cur.w.to)}</span>
          <span class="block truncate">${esc(cur.e.title)}</span>`
-      : next ? `<span class="font-semibold tabular-nums">${hm(next.w.from)}</span> <span class="${muted}">${esc(relLabel(next.w.from - t))}</span> · <strong>${esc(next.e.room)}</strong>${hall(next.e)}
+      : next ? `<span class="font-semibold tabular-nums">${hm(next.w.from)}</span> <span class="${muted}">${esc(relLabel(next.w.from - t))}</span> · <strong>${esc(next.e.room)}</strong>${hall(next.e)}${next.st === 'open' ? maybeText() : ''}
          <span class="block truncate">${esc(next.e.title)}</span>`
         : `<span class="${muted}">${L('keine weiteren Talks geplant', 'no more talks planned')}</span>`;
     const stats = `${label ? `${esc(label)} · ` : ''}${list.length} Talk${list.length === 1 ? '' : 's'}${!p.me && p.created_at ? ` · ${L('Stand', 'as of')} ${fStamp.format(p.created_at * 1000)}` : ''}`;
     // Antippen klappt die weiteren Talks dieser Person auf
     const open = gpOpen.has(p.pk);
     const shownNow = cur || next;
-    const rest = list.filter((x) => x.w.to > t && x !== shownNow);
+    const rest = going.filter((x) => x.w.to > t && x !== shownNow);
     const MAX = gpAll.has(p.pk) ? Infinity : 2;   // erst nach Tipp auf „+ N weitere“ alles
     const more = !rest.length
       ? `<p class="px-2 py-1.5 text-sm ${muted}">${L('Danach nichts mehr geplant.', 'Nothing else planned after that.')}</p>`
@@ -2972,7 +3315,7 @@
         return `<button type="button" data-open="${esc(x.e.guid)}" class="flex w-full min-w-0 items-center gap-2 rounded-lg px-2 py-1.5 text-left text-sm hover:bg-slate-100 dark:hover:bg-ink-850">
           <span class="w-1 self-stretch rounded-full" style="background:${x.e.color}"></span>
           <span class="w-[6.75rem] shrink-0 whitespace-nowrap text-xs tabular-nums ${muted}">${esc(wd)} <span class="font-semibold text-slate-700 dark:text-slate-200">${hm(x.w.from)}–${hm(x.w.to)}</span></span>
-          <span class="min-w-0 flex-1"><span class="block truncate font-medium">${esc(x.e.title)}</span><span class="block truncate text-xs ${muted}">${esc(x.e.room)}</span></span>
+          <span class="min-w-0 flex-1"><span class="block truncate font-medium">${esc(x.e.title)}</span><span class="block truncate text-xs ${muted}">${esc(x.e.room)}${x.st === 'open' ? maybeText() : ''}</span></span>
         </button>`;
       }).join('') + (rest.length > 2
         ? `<button type="button" data-action="gp-more" data-pk="${esc(p.pk)}" class="px-2 pt-1 text-xs font-medium text-violet-600 underline underline-offset-2 dark:text-violet-300">${gpAll.has(p.pk) ? L('Weniger anzeigen', 'Show less') : L(`+ ${rest.length - 2} weitere`, `+ ${rest.length - 2} more`)}</button>`
@@ -3018,7 +3361,7 @@
     // Personen: ich (mit lokaler, auch ungespeicherter Auswahl) + die anderen
     if (gpScope !== 'all' && !gById(gpScope)) gpScope = 'all';
     const scopeG = gpScope === 'all' ? (gs.list.length === 1 ? gs.list[0] : null) : gById(gpScope);
-    const people = [{ pk: (gs.list.find((g) => g.mePk) || {}).mePk || 'me', name: myName() || L('Du', 'You'), me: true, sel: store.sel, created_at: gs.me.base }]
+    const people = [{ pk: (gs.list.find((g) => g.mePk) || {}).mePk || 'me', name: myName() || L('Du', 'You'), me: true, sel: withoutSkipped(store.sel), created_at: gs.me.base }]
       .concat(Object.entries(members).filter(([, m]) => gpScope === 'all' || m.gid === gpScope)
         .map(([pk, m]) => ({ pk, name: m.name, sel: m.sel, created_at: m.created_at }))
         .sort((a, b) => a.name.localeCompare(b.name, LANG)));
@@ -3027,6 +3370,7 @@
     const shown = people.filter((p) => !hidden.has(p.pk));
     const commonOnly = !!store.settings.gpCommon && shown.length > 1;
     const evOf = personEvents, chip = personChip;
+    const maybe = (p, e) => isMaybe(statesOf(p.sel)[e.guid]);
 
     // Wer ist gerade wo / als Nächstes wo?
     const where = shown.map((p) => personRow(p, t, '', true)).join('');
@@ -3059,7 +3403,7 @@
           <h2 class="mb-2 text-lg font-bold">${esc(d.label)} <span class="text-sm font-normal text-slate-500 dark:text-slate-400">· ${L('Tag', 'Day')} ${d.index}</span></h2>
           <div class="space-y-1.5">${items.map((e) => {
             const who = shown.filter((p) => p.sel[e.code]);
-            const everyone = people.length > 1 && people.every((p) => p.sel[e.code]);
+            const everyone = people.length > 1 && people.every((p) => p.sel[e.code] && !maybe(p, e));
             const past = e.end < t;
             return `
             <div role="button" tabindex="0" data-open="${esc(e.guid)}" class="flex cursor-pointer items-stretch gap-3 rounded-xl border border-slate-200 bg-white p-3 shadow-xs hover:shadow-md dark:border-ink-800 dark:bg-ink-900 ${past ? 'opacity-55' : ''}">
@@ -3070,7 +3414,7 @@
                 <h3 class="font-semibold leading-snug text-pretty">${esc(e.title)}</h3>
                 <div class="mt-1.5 flex flex-wrap items-center gap-1.5">${who.map((p) => {
                   const w = winOf(e, p.sel[e.code]);
-                  return `<span class="inline-flex items-center gap-1">${chip(p, `title="${esc(p.name)}: ${hm(w.from)}–${hm(w.to)}"`)}${w.partial ? `<span class="text-[11px] text-slate-500 tabular-nums">${hm(w.from)}–${hm(w.to)}</span>` : ''}</span>`;
+                  return `<span class="inline-flex items-center gap-1">${chip(p, `title="${esc(p.name)}: ${hm(w.from)}–${hm(w.to)}"`)}${maybe(p, e) ? maybeText() : ''}${w.partial ? `<span class="text-[11px] text-slate-500 tabular-nums">${hm(w.from)}–${hm(w.to)}</span>` : ''}</span>`;
                 }).join('')}${everyone ? `<span class="inline-flex h-6 items-center gap-1 rounded-full border border-emerald-500/50 pr-2.5 pl-1.5 text-xs font-semibold text-emerald-700 dark:text-emerald-300" title="${L('Alle sind dabei', 'Everyone is going')}">${icon('check', 'size-3.5')}${L('alle dabei', 'everyone')}</span>` : ''}</div>
               </div>
               ${toggleButton(e)}
@@ -3105,7 +3449,8 @@
 
   // Kalenderdatei (.ics) – für Handy-Kalender, Outlook usw.
   function doIcs() {
-    const list = myEvents();
+    const states = myStates();
+    const list = goingEvents();   // ohne Alternativen
     if (!list.length) { toast(L('Wähle zuerst ein paar Talks aus', 'Select some talks first'), 'warn'); return; }
     const icsDate = (ms) => new Date(ms).toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, '');
     const txt = (s) => String(s || '').replace(/\\/g, '\\\\').replace(/;/g, '\\;').replace(/,/g, '\\,').replace(/\r?\n/g, '\\n');
@@ -3123,14 +3468,16 @@
     list.forEach((e) => {
       const w = win(e);
       const where = roomWhere(e.room);
+      const open = states[e.guid].st === 'open';
       const desc = [
+        open ? L('Noch offen: Du hast dir zur selben Zeit mehrere Talks gemerkt.', 'Still open: you saved several talks for this time.') : '',
         e.persons.length ? L('Mit: ', 'With: ') + e.persons.map((p) => p.name).join(', ') : '',
         w.partial ? L(`Talk läuft ${hm(e.start)}–${hm(e.end)}`, `Talk runs ${hm(e.start)}–${hm(e.end)}`) : '',
         store.sel[e.code]?.note ? L('Notiz: ', 'Note: ') + store.sel[e.code].note : '',
         e.abstract, e.url,
       ].filter(Boolean).join('\n\n');
       lines.push('BEGIN:VEVENT', `UID:${e.guid}@mein-fahrplan`, `DTSTAMP:${stamp}`,
-        `DTSTART:${icsDate(w.from)}`, `DTEND:${icsDate(w.to)}`,
+        `STATUS:${open ? 'TENTATIVE' : 'CONFIRMED'}`, `DTSTART:${icsDate(w.from)}`, `DTEND:${icsDate(w.to)}`,
         `SUMMARY:${txt(e.title)}`, `LOCATION:${txt(e.room + (where ? ' (' + where + ')' : ''))}`,
         `DESCRIPTION:${txt(desc)}`, e.url ? `URL:${e.url}` : '', e.track ? `CATEGORIES:${txt(e.track)}` : '',
         'BEGIN:VALARM', 'ACTION:DISPLAY', 'TRIGGER:-PT10M', `DESCRIPTION:${txt(e.title + ' in ' + e.room)}`, 'END:VALARM',
@@ -3201,20 +3548,24 @@
         <li>Switch the <b>day</b> at the top. Under <b>“Rooms”</b> you can hide halls. With a mouse, <b>click and drag</b> between talks to move the calendar in any direction. On the far right, <b>“No fixed room”</b> lists events whose location is still open or only described.</li>
         <li><b>“Highlight mine only”</b> greys out everything else.</li>
         <li>In the list you can <b>search</b> by title, person or topic.</li>
-        <li>If two selected talks overlap, they are marked <b>“Overlap”</b>.</li>
+        <li>You can save <b>several talks for the same time</b>. They stay marked as <b>“Option”</b> with a dashed outline until you pick one.</li>
       </ul>`],
     ['zeiten', 'clock', 'Arrive, leave, notes', `
       <p>Tap a talk to open its details. There you can set <b>when you arrive and leave</b> if you only see part of it, and write a <b>note</b>.</p>
       <p>These times also count for overlaps: if you leave early, the next talk may fit after all.</p>`],
+    ['live', 'clock', 'On the go: Live Schedule', `
+      <p>The <b>Live Schedule</b> (bottom left on the phone) shows only what is on now and what is up next, with all the options you saved for that time. <b>“Pick this one”</b> settles it and hides the alternatives (<b>“Undo pick”</b> brings them back), <b>“Skip”</b> drops the slot. Skipped talks stay saved, and <b>“Go after all”</b> brings them back.</p>
+      <p>If the app knows which room you are in, it also tells you <b>when to leave</b>. In a group, tap a name at the top to see the same view for that person.</p>`],
     ['mein', 'star', 'My schedule', `
-      <p><b>My schedule</b> shows only your talks, sorted by day, with room and times. At the top you see what is <b>on now</b> and what is <b>up next</b>.</p>
+      <p><b>My schedule</b> shows only your talks, sorted by day, with room and times. At the top you see what is <b>on now</b> and <b>up next</b>; the <b>Live Schedule</b> shows all options for it.</p>
+      <p>Talks at the same time are grouped into one block. <b>“Pick this one”</b> settles it, now or later. The others are kept as <b>alternatives</b>, so you can switch at any time, for example when the room is full. Breaks, walks and statistics follow your pick.</p>
       <p>Between two talks you see the estimated walk. <b>“tight!”</b> means the break is barely enough for it, or too short.</p>`],
     ['karte', 'map', 'Map', `
       <p>The <b>Map</b> (in the menu, on the phone also at the bottom) shows halls, rooms and entrances. Tap a room to see where it is and what is on there. <b>“Route from here”</b> estimates the walk to a second room. Rooms in your schedule and in the talk details link to the map.</p>
       <p>Zoom with <b>+ / −</b> or two fingers. A dashed outline means the position is only approximate. The map also works offline.</p>
       <p>The room of <b>your next talk</b> has a blue ring with the start time.</p>`],
     ['statistik', 'chart', 'Statistics', `
-      <p><b>Statistics</b> (in the menu) adds up your minutes per category, day, room and language. In a group, <b>Talk buddies</b> shows who shares the most talks with you. During the congress, <b>“So far”</b> only counts what has already happened.</p>`],
+      <p><b>Statistics</b> (in the menu) adds up your minutes per category, day, room and language, and shows how many slots are still open. In a group, <b>Talk buddies</b> shows who shares the most talks with you. During the congress, <b>“So far”</b> only counts what has already happened.</p>`],
     ['link', 'share', 'Stored in the link', `
       <p>Your selection with times and notes lives <b>compressed in the page address</b>. There is no account and no server.</p>
       <ul>
@@ -3233,7 +3584,7 @@
         <li>Your plan is <b>shared automatically</b> a few seconds after each change. A quiet “shared 11:42” shows at the top.</li>
         <li>The others’ plans arrive <b>every minute on their own</b> while the page is open. When someone changes something, a short notice appears.</li>
         <li>Each person can change <b>only their own plan</b>, so there are no conflicts.</li>
-        <li>The <b>group plan</b> shows who is where right now and who attends which talks. Tap people to <b>show or hide</b> them, and “Shared talks only” shows where you are together.</li>
+        <li>The <b>group plan</b> shows who is where right now and who attends which talks. Tap people to <b>show or hide</b> them, and “Shared talks only” shows where you are together. <b>“maybe”</b> means the person has saved the talk but not settled on it.</li>
         <li><b>“Where are the others?”</b> in My schedule unfolds the same at a glance: who is where now and what is next. Tap a person for more talks.</li>
         <li>In the calendar and the list, the others’ <b>initials</b> appear right on the talk.</li>
         <li>Plans travel <b>encrypted</b> via public Nostr relays. Anyone with the invite link can read all plans of the group, so only share it with people you trust.</li>
@@ -3254,7 +3605,7 @@
     ['daten', 'download', 'Export, import, calendar', `
       <ul>
         <li><b>Export as JSON</b> saves your plan as a file, <b>Import from JSON</b> loads it again, replacing or merging.</li>
-        <li><b>To calendar (.ics)</b> puts your talks into your phone or computer calendar, with your arrive/leave times.</li>
+        <li><b>To calendar (.ics)</b> puts your talks into your phone or computer calendar, with your arrive/leave times. Alternatives are left out; open options are marked as tentative.</li>
         <li><b>Remove all talks</b> empties your plan; group and settings stay. All of this is in the menu under <b>Advanced</b>.</li>
         <li><b>Reset device</b> (menu, under “Advanced”) deletes everything <b>on this device</b>: selection, group, name, settings. Type “reset” to confirm. Your other devices and the group stay unchanged.</li>
       </ul>`],
@@ -3279,20 +3630,24 @@
           <li>Oben wechselst du den <b>Tag</b>. Unter <b>„Räume“</b> blendest du Säle aus. Mit der Maus verschiebst du den Kalender bei <b>gedrückter Taste</b> zwischen den Talks in alle Richtungen. Ganz rechts unter <b>„Ohne festen Raum“</b> stehen Events, deren Ort noch offen oder nur beschrieben ist.</li>
           <li><b>„Nur meine hervorheben“</b> graut alles andere aus.</li>
           <li>In der Liste kannst du nach Titel, Person oder Thema <b>suchen</b>.</li>
-          <li>Überschneiden sich zwei gewählte Talks, steht <b>„Überschneidung“</b> daran.</li>
+          <li>Du kannst dir <b>mehrere Talks zur selben Zeit</b> merken. Sie sind gestrichelt umrandet und als <b>„Option“</b> markiert, bis du dich festlegst.</li>
         </ul>`],
       ['zeiten', 'clock', 'Kommen, gehen, Notizen', `
         <p>Tippe auf einen Talk, um die Details zu öffnen. Dort kannst du eintragen, <b>wann du kommst und gehst</b>, falls du nur einen Teil siehst, und eine <b>Notiz</b> schreiben.</p>
         <p>Die Zeiten zählen auch bei Überschneidungen: Gehst du früher, passt der nächste Talk vielleicht doch.</p>`],
+      ['live', 'clock', 'Unterwegs: Live-Fahrplan', `
+        <p>Der <b>Live-Fahrplan</b> (auf dem Handy unten links) zeigt nur, was jetzt läuft und was als Nächstes kommt, mit allen Optionen, die du dir für die Zeit gemerkt hast. Mit <b>„Diesen nehmen“</b> legst du dich fest, die Alternativen sind dann ausgeblendet (<b>„Wieder offen lassen“</b> holt sie zurück). Mit <b>„Überspringen“</b> lässt du die Zeit aus. Übersprungene Talks bleiben gemerkt, <b>„Doch hingehen“</b> holt sie zurück.</p>
+        <p>Weiß die App, in welchem Raum du bist, steht dort auch, <b>wann du losgehen musst</b>. In einer Gruppe tippst du oben auf einen Namen und siehst dieselbe Ansicht für diese Person.</p>`],
       ['mein', 'star', 'Mein Fahrplan', `
-        <p>Unter <b>Mein Fahrplan</b> stehen nur deine Talks, nach Tagen sortiert, mit Raum und Zeiten. Oben siehst du, was <b>gerade läuft</b> und was <b>als Nächstes</b> kommt.</p>
+        <p>Unter <b>Mein Fahrplan</b> stehen nur deine Talks, nach Tagen sortiert, mit Raum und Zeiten. Oben steht, was <b>gerade läuft</b> und was <b>als Nächstes</b> kommt; alle Optionen dafür zeigt der <b>Live-Fahrplan</b>.</p>
+        <p>Talks zur selben Zeit stehen zusammen in einem Block. Mit <b>„Diesen nehmen“</b> legst du dich fest, jetzt oder später. Die anderen bleiben als <b>Alternativen</b> erhalten. So kannst du jederzeit wechseln, zum Beispiel wenn der Saal voll ist. Pausen, Wege und Statistik richten sich nach deiner Wahl.</p>
         <p>Zwischen zwei Talks steht der geschätzte Weg. <b>„knapp!“</b> heißt: Die Pause reicht dafür gerade so oder nicht.</p>`],
       ['karte', 'map', 'Karte', `
         <p>Die <b>Karte</b> (im Menü, auf dem Handy auch unten) zeigt Hallen, Räume und Eingänge. Tippe auf einen Raum, um zu sehen, wo er liegt und was dort läuft. <b>„Weg von hier“</b> schätzt den Weg zu einem zweiten Raum. Räume in deinem Fahrplan und in den Talk-Details führen direkt zur Karte.</p>
         <p>Zoomen mit <b>+ / −</b> oder zwei Fingern. Ein gestrichelter Rand heißt: Lage nur ungefähr bekannt. Die Karte geht auch offline.</p>
         <p>Der Raum <b>deines nächsten Talks</b> hat einen blauen Ring mit der Startzeit.</p>`],
       ['statistik', 'chart', 'Statistik', `
-        <p>Die <b>Statistik</b> (im Menü) zählt deine Minuten pro Kategorie, Tag, Raum und Sprache zusammen. In einer Gruppe zeigt <b>Talk-Buddies</b>, wer die meisten Talks mit dir teilt. Während des Congress zählt <b>„Bis jetzt“</b> nur, was schon vorbei ist.</p>`],
+        <p>Die <b>Statistik</b> (im Menü) zählt deine Minuten pro Kategorie, Tag, Raum und Sprache zusammen und zeigt, wie viele Zeiten noch offen sind. In einer Gruppe zeigt <b>Talk-Buddies</b>, wer die meisten Talks mit dir teilt. Während des Congress zählt <b>„Bis jetzt“</b> nur, was schon vorbei ist.</p>`],
       ['link', 'share', 'Gespeichert im Link', `
         <p>Deine Auswahl mit Zeiten und Notizen steckt <b>komprimiert in der Adresse</b> der Seite. Es gibt kein Konto und keinen Server.</p>
         <ul>
@@ -3311,7 +3666,7 @@
           <li>Dein Plan wird <b>automatisch geteilt</b>, ein paar Sekunden nach jeder Änderung. Oben steht dann leise „geteilt 11:42“.</li>
           <li>Die Pläne der anderen kommen <b>jede Minute von selbst</b>, solange die Seite offen ist. Ändert jemand etwas, erscheint ein kurzer Hinweis.</li>
           <li>Jede Person kann <b>nur ihren eigenen Plan</b> ändern. Konflikte gibt es deshalb nicht.</li>
-          <li>Im <b>Gesamtplan</b> siehst du, wer gerade wo ist und wer welche Talks besucht. Personen lassen sich per Tippen <b>ein- und ausblenden</b>, und „Nur gemeinsame Talks“ zeigt, wo ihr zusammen seid.</li>
+          <li>Im <b>Gesamtplan</b> siehst du, wer gerade wo ist und wer welche Talks besucht. Personen lassen sich per Tippen <b>ein- und ausblenden</b>, und „Nur gemeinsame Talks“ zeigt, wo ihr zusammen seid. <b>„vielleicht“</b> heißt: gemerkt, aber nicht festgelegt.</li>
           <li><b>„Wo sind die anderen?“</b> in „Mein Fahrplan“ klappt dasselbe auf: wer gerade wo ist und was als Nächstes kommt. Person antippen zeigt weitere Talks.</li>
           <li>Im Kalender und in der Liste stehen die <b>Kürzel</b> der anderen direkt am Talk.</li>
           <li>Die Pläne laufen <b>verschlüsselt</b> über öffentliche Nostr-Relays. Wer den Einladungslink hat, kann alle Pläne der Gruppe lesen, also nur an Vertraute weitergeben.</li>
@@ -3332,7 +3687,7 @@
       ['daten', 'download', 'Export, Import, Kalender', `
         <ul>
           <li><b>Export als JSON</b> speichert deinen Plan als Datei, <b>Import aus JSON</b> lädt ihn wieder, als Ersatz oder zusammengeführt.</li>
-          <li><b>In Kalender (.ics)</b> legt deine Talks in deinen Handy- oder Computer-Kalender, mit deinen Komme/Gehe-Zeiten.</li>
+          <li><b>In Kalender (.ics)</b> legt deine Talks in deinen Handy- oder Computer-Kalender, mit deinen Komme/Gehe-Zeiten. Alternativen fehlen darin, offene Optionen sind als vorläufig markiert.</li>
           <li><b>Alle Talks entfernen</b> leert deinen Plan, Gruppe und Einstellungen bleiben. Du findest alles im Menü unter <b>Erweitert</b>.</li>
           <li><b>Gerät zurücksetzen</b> (Menü, unter „Erweitert“) löscht alles <b>auf diesem Gerät</b>: Auswahl, Gruppe, Name, Einstellungen. Zum Bestätigen „reset“ eingeben. Deine anderen Geräte und die Gruppe bleiben unverändert.</li>
         </ul>`],
@@ -3381,6 +3736,7 @@
     // Beim Wechsel der Ansicht startet alles rund um die Gruppe wieder zugeklappt
     if (route.view !== foldView) { foldView = route.view; groupCardOpen = othersOpen = false; gpOpen.clear(); gpAll.clear(); }
     if (route.view === 'kalender') renderCalendar(opts);
+    else if (route.view === 'live') renderLive();
     else if (route.view === 'liste') renderList();
     else if (route.view === 'mein') renderMine();
     else if (route.view === 'gruppe') renderGroupView();
@@ -3427,9 +3783,15 @@
     'map-in': () => zoomMap(1.6),
     'map-out': () => zoomMap(1 / 1.6),
     'list-day': (t) => { listState.day = t.dataset.day; renderList(); },
+    'list-prog': (t) => {
+      listState.prog = listState.prog === t.dataset.prog ? '' : t.dataset.prog;
+      // Eine Kategorie aus dem anderen Teil des Programms ergäbe eine leere Liste
+      if (listState.prog && !data.events.some((e) => progOf(e) === listState.prog && categoryOf(e) === listState.track)) listState.track = '';
+      renderList();
+    },
     'list-mine': () => { listState.mine = !listState.mine; renderList(); },
     'list-filters': () => { listState.open = !listState.open; renderList(); },
-    'list-reset': () => { Object.assign(listState, { q: '', day: '', track: '', room: '', lang: '', mine: false }); renderList(); },
+    'list-reset': () => { Object.assign(listState, { q: '', day: '', prog: '', track: '', room: '', lang: '', mine: false }); renderList(); },
     'cal-rooms': () => { calRoomsOpen = !calRoomsOpen; render(); },
     'cal-rooms-all': () => { store.settings.hiddenRooms = []; save(); render(); },
     room: (t) => {
@@ -3475,6 +3837,12 @@
       if (ok !== 'yes') return;
       store.sel = {}; save(); render(); toast(L('Fahrplan geleert', 'Schedule cleared'));
     },
+    pick: (t) => setPick(data.byGuid[t.dataset.guid], true),
+    unpick: (t) => setPick(data.byGuid[t.dataset.guid], false),
+    skip: (t) => setSkip(t.dataset.guids.split(',').map((g) => data.byGuid[g]), true),
+    unskip: (t) => setSkip([data.byGuid[t.dataset.guid]], false),
+    'live-person': (t) => { livePk = t.dataset.pk; render({ scroll: true }); },
+    alts: (t) => { const g = t.dataset.guid; altOpen.has(g) ? altOpen.delete(g) : altOpen.add(g); render(); },
     'drop-missing': () => { missing().forEach((g) => delete store.sel[g]); save(); render(); },
     'reset-window': () => { const e = data.byGuid[route.e]; if (e) { store.sel[e.code].a = 0; store.sel[e.code].l = e.dur; save(); render(); } },
   };
@@ -3549,7 +3917,7 @@
   setInterval(() => {
     applyTheme();
     const busy = document.activeElement && document.activeElement.matches('input, textarea, select');
-    if (!busy && !$('#dialog-root').innerHTML && (route.view === 'kalender' || route.view === 'mein' || route.view === 'gruppe' || (route.view === 'karte' && !mapBusy))) render();
+    if (!busy && !$('#dialog-root').innerHTML && (route.view === 'live' || route.view === 'kalender' || route.view === 'mein' || route.view === 'gruppe' || (route.view === 'karte' && !mapBusy))) render();
   }, 60 * 1000);
   // Alle 10 Minuten nach Fahrplan-Änderungen schauen
   setInterval(() => {
@@ -3644,6 +4012,7 @@
       let sel = deviceFromHash() ? null : await selFromQuery(q);
       // Adresse ohne Auswahl (z. B. #/gruppe oder leer): zuletzt benutzten Plan zeigen
       if (sel === null && store.lastP) sel = await decodeP(store.lastP);
+      if (DEMO && data) sel = await seedDemo(sel);
       store.sel = sel || {};
     } catch (e) {
       store.sel = {};
@@ -3665,8 +4034,8 @@
     // Sonst mit Gruppenschlüssel automatisch alle Pläne holen.
     if (devJoined) runGroup('join', afterDevice);
     else if (joined) runGroup('join', () => afterJoin(joined));
-    else if (hasGroup() && navigator.onLine) runGroup('load', () => loadAll(true), true);
+    else if (!DEMO && hasGroup() && navigator.onLine) runGroup('load', () => loadAll(true), true);
     // Erster Start als Web-App: einmal fragen, ob Gruppe/Plan aus dem Browser mitkommen soll
-    if (!dev && !gk) setTimeout(appFirstRun, 1200);
+    if (!dev && !gk && !DEMO) setTimeout(appFirstRun, 1200);
   })();
 })();
