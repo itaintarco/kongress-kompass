@@ -1492,12 +1492,12 @@
           <div class="text-xs text-slate-500 dark:text-slate-400">${durLabel(e.dur)}</div>
         </div>
         <div class="w-1 shrink-0 self-stretch rounded-full" style="background:${e.color}"></div>
-        <div class="min-w-0 flex-1">
+        <div class="min-w-0 flex-1 wrap-anywhere">
           <h3 class="font-semibold leading-snug text-pretty">${esc(e.title)}</h3>
           ${e.subtitle ? `<p class="text-sm text-slate-600 dark:text-slate-400">${esc(e.subtitle)}</p>` : ''}
           ${e.persons.length ? `<p class="mt-0.5 text-sm text-slate-600 dark:text-slate-400">${speakersLine(e)}</p>` : ''}
           <div class="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-500 dark:text-slate-400">
-            <span class="inline-flex items-center gap-1">${icon('pin', 'size-3.5')}${esc(e.room)}</span>
+            <span class="inline-flex min-w-0 max-w-full items-center gap-1">${icon('pin', 'size-3.5 shrink-0')}<span class="min-w-0 wrap-anywhere">${esc(e.room)}</span></span>
             ${trackPill(e)}
             ${e.language ? `<span>${langLabel(e.language)}</span>` : ''}
             ${e.type && e.type !== 'Talk' ? `<span class="rounded bg-slate-100 px-1.5 py-0.5 dark:bg-ink-800">${esc(e.type)}</span>` : ''}
@@ -2246,9 +2246,20 @@
   }
 
   // ---------------------------------------------------------------- Detailansicht
+  // Nach dem Schließen der Details den Talk leicht markieren, damit man die Stelle wiederfindet.
+  // Als Stilregel statt Klasse: So bleibt die Markierung, wenn die Ansicht neu gezeichnet wird.
+  let markGuid = '', markView = '', detailOpen = false;
+  const markStyle = document.head.appendChild(document.createElement('style'));
+  function renderMark(e) {
+    if (route.view !== markView) { markView = route.view; markGuid = ''; }
+    if (e && !detailOpen) markGuid = e.guid;   // über Links in den Details weitergeklickt: der erste zählt
+    detailOpen = !!e;
+    markStyle.textContent = !e && markGuid ? `#view [data-open="${CSS.escape(markGuid)}"] { background-image: linear-gradient(rgb(14 165 233 / .09), rgb(14 165 233 / .09)); }` : '';
+  }
   function renderModal() {
     const root = $('#modal-root');
     const e = route.e && data ? (data.byGuid[route.e] || data.byCode[route.e]) : null;
+    renderMark(e);
     if (!e) { root.innerHTML = ''; document.body.style.overflow = ''; return; }
     const sel = isSel(e.guid);
     const w = win(e);
@@ -3547,7 +3558,7 @@
       <ul>
         <li>Switch the <b>day</b> at the top. Under <b>“Rooms”</b> you can hide halls. With a mouse, <b>click and drag</b> between talks to move the calendar in any direction. On the far right, <b>“No fixed room”</b> lists events whose location is still open or only described.</li>
         <li><b>“Highlight mine only”</b> greys out everything else.</li>
-        <li>In the list you can <b>search</b> by title, person or topic.</li>
+        <li>In the list you can <b>search</b> by title, person or topic. After you close a talk’s details, it keeps a faint blue tint, so you can pick up where you were.</li>
         <li>You can save <b>several talks for the same time</b>. They stay marked as <b>“Option”</b> with a dashed outline until you pick one.</li>
       </ul>`],
     ['zeiten', 'clock', 'Arrive, leave, notes', `
@@ -3629,7 +3640,7 @@
         <ul>
           <li>Oben wechselst du den <b>Tag</b>. Unter <b>„Räume“</b> blendest du Säle aus. Mit der Maus verschiebst du den Kalender bei <b>gedrückter Taste</b> zwischen den Talks in alle Richtungen. Ganz rechts unter <b>„Ohne festen Raum“</b> stehen Events, deren Ort noch offen oder nur beschrieben ist.</li>
           <li><b>„Nur meine hervorheben“</b> graut alles andere aus.</li>
-          <li>In der Liste kannst du nach Titel, Person oder Thema <b>suchen</b>.</li>
+          <li>In der Liste kannst du nach Titel, Person oder Thema <b>suchen</b>. Schließt du die Details eines Talks, bleibt er ganz leicht blau hinterlegt. So findest du die Stelle wieder.</li>
           <li>Du kannst dir <b>mehrere Talks zur selben Zeit</b> merken. Sie sind gestrichelt umrandet und als <b>„Option“</b> markiert, bis du dich festlegst.</li>
         </ul>`],
       ['zeiten', 'clock', 'Kommen, gehen, Notizen', `
