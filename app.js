@@ -1281,7 +1281,7 @@
             <summary class="${sideItem} cursor-pointer list-none [&::-webkit-details-marker]:hidden">${icon('gear', 'size-[18px]')}<span class="flex-1">${L('Erweitert', 'Advanced')}</span><span class="text-slate-400 transition-transform group-open/adv:rotate-180">${icon('chevron', 'size-4')}</span></summary>
             <div class="ml-[1.4rem] mt-0.5 space-y-0.5 border-l border-slate-200 pl-2 dark:border-ink-800">
               <button type="button" data-action="export" class="${sideItem}">${icon('download', 'size-[18px]')}${L('Export als JSON', 'Export as JSON')}</button>
-              <button type="button" data-action="import" class="${sideItem}">${icon('upload', 'size-[18px]')}${L('Import aus JSON', 'Import from JSON')}</button>
+              <button type="button" data-action="import" class="${sideItem}">${icon('upload', 'size-[18px]')}${L('Import (Hub, App, JSON)', 'Import (Hub, app, JSON)')}</button>
               <button type="button" data-action="ics" class="${sideItem}">${icon('calendar', 'size-[18px]')}${L('In Kalender (.ics)', 'To calendar (.ics)')}</button>
               ${data && Object.keys(store.sel).length ? `<button type="button" data-action="clear" class="${sideItem} !text-red-600 dark:!text-red-400">${icon('trash', 'size-[18px]')}${L('Alle Talks entfernen', 'Remove all talks')}</button>` : ''}
               <button type="button" data-action="reset-device" class="${sideItem} !text-red-600 dark:!text-red-400">${icon('refresh', 'size-[18px]')}${L('Gerät zurücksetzen', 'Reset device')}</button>
@@ -2165,10 +2165,10 @@
       <div class="mt-8 rounded-2xl border border-dashed border-slate-300 p-8 text-center dark:border-ink-700">
         <div class="mx-auto grid size-12 place-items-center rounded-full bg-orange-100 text-orange-500 dark:bg-orange-500/15">${icon('star', 'size-6')}</div>
         <h2 class="mt-3 text-lg font-semibold">${L('Noch keine Talks gewählt', 'No talks selected yet')}</h2>
-        <p class="mx-auto mt-1 max-w-md text-sm text-slate-500 dark:text-slate-400">${L(`Tippe im Kalender oder in der Liste auf ${icon('plus', 'size-4 inline')}, um Talks in deinen Fahrplan zu übernehmen. Oder importiere einen gespeicherten Fahrplan.`, `Tap ${icon('plus', 'size-4 inline')} in the calendar or the list to add talks to your schedule. Or import a saved schedule.`)}</p>
+        <p class="mx-auto mt-1 max-w-md text-sm text-slate-500 dark:text-slate-400">${L(`Tippe im Kalender oder in der Liste auf ${icon('plus', 'size-4 inline')}, um Talks in deinen Fahrplan zu übernehmen. Oder importiere deine Favoriten aus dem Hub oder der Fahrplan-App.`, `Tap ${icon('plus', 'size-4 inline')} in the calendar or the list to add talks to your schedule. Or import your favorites from the Hub or the Fahrplan app.`)}</p>
         <div class="mt-4 flex flex-wrap justify-center gap-2">
           <a href="${hashFor({ view: 'kalender', day: route.day })}" class="${btnPrimary}">${icon('calendar', 'size-4')}${L('Zum Kalender', 'To the calendar')}</a>
-          <button type="button" data-action="import" class="${btnSoft}">${icon('upload', 'size-4')}${L('JSON importieren', 'Import JSON')}</button>
+          <button type="button" data-action="import" class="${btnSoft}">${icon('upload', 'size-4')}${L('Favoriten importieren', 'Import favorites')}</button>
         </div>
       </div>`;
 
@@ -2973,16 +2973,88 @@
     go({ view: 'mein' });
     render();
   }
-  function doImport() { const inp = $('#import-file'); inp.value = ''; inp.click(); }
+  // Favoriten aus dem Hub (iCal) oder der Fahrplan-App (JSON mit „lectures“).
+  // Zuordnung über die GUID. Sonst über die Zahl im Slug (40c3-<id>-…), aber nur wenn
+  // auch Beginn oder Titel passen. Nie über den ganzen Slug: Der ändert sich.
+  function matchFavorites(items) {
+    const norm = (t) => String(t || '').trim().toLowerCase();
+    const sel = {}, unmatched = [];
+    for (const it of items) {
+      let e = data.byGuid[norm(it.guid)];
+      if (!e) {
+        const m = /(?:^|\/)\d+c3-(\d+)-/i.exec(it.ref || '');
+        const x = m && data.byId[m[1]];
+        if (x && (x.start === it.start || (norm(it.title) && norm(x.title) === norm(it.title)))) e = x;
+      }
+      if (e) sel[e.code] = snapshot(e);
+      else unmatched.push(String(it.title || it.guid || L('Ohne Titel', 'Untitled')));
+    }
+    return { sel, unmatched };
+  }
+  async function applyFavorites({ sel, unmatched }, unreadable = 0) {
+    const codes = Object.keys(sel);
+    if (!codes.length) { toast(L('Keine passenden Talks gefunden – dein Plan bleibt unverändert', 'No matching talks found – your plan is unchanged'), 'error'); return; }
+    const existing = Object.keys(store.sel).length;
+    const fresh = codes.filter((c) => !store.sel[c]).length;
+    const mode = await askChoice(L('Favoriten importieren', 'Import favorites'), `
+      <ul class="list-disc space-y-1 pl-5">
+        <li>${L(`${codes.length} Talks gefunden`, `${codes.length} talks matched`)}</li>
+        <li>${L(`${codes.length - fresh} davon schon in deinem Plan`, `${codes.length - fresh} of them already in your plan`)}</li>
+        ${unmatched.length ? `<li>${L(`${unmatched.length} nicht im Fahrplan gefunden:`, `${unmatched.length} not found in the schedule:`)}
+          <ul class="list-disc pl-5">${unmatched.map((t) => `<li>${esc(t)}</li>`).join('')}</ul>
+          ${L('Seite gerade erst geöffnet? Dann lädt der Fahrplan vielleicht noch. Importiere in einer Minute einfach noch einmal.', 'Just opened this page? The schedule may still be loading. Simply import again in a minute.')}</li>` : ''}
+        ${unreadable ? `<li>${L(`${unreadable} Einträge nicht lesbar`, `${unreadable} entries could not be read`)}</li>` : ''}
+      </ul>
+      ${existing ? `<p class="mt-3">${L('Zusammenführen ergänzt nur fehlende Talks, deine Notizen und Zeiten bleiben. Ersetzen entfernt deinen bisherigen Plan.', 'Merge only adds missing talks and keeps your notes and times. Replace removes your current plan.')}</p>` : ''}`,
+    existing
+      ? [{ id: 'merge', label: L('Zusammenführen', 'Merge'), primary: true }, { id: 'replace', label: L('Ersetzen', 'Replace') }, { id: null, label: L('Abbrechen', 'Cancel') }]
+      : [{ id: 'merge', label: L('Importieren', 'Import'), primary: true }, { id: null, label: L('Abbrechen', 'Cancel') }]);
+    if (!mode) return;
+    // Der Fahrplan kann sich neu geladen haben, während der Dialog offen war
+    remapSel(sel, null);
+    const added = Object.keys(sel).filter((c) => !store.sel[c]).length;
+    if (mode === 'merge' && !added) { toast(L('Alle Talks sind schon in deinem Plan', 'All talks are already in your plan')); return; }
+    store.sel = mode === 'merge' ? Object.assign({}, sel, store.sel) : sel;
+    save();
+    const n = mode === 'merge' ? added : Object.keys(sel).length;
+    toast(L(`${n} Talks importiert`, `${n} talks imported`));
+    go({ view: 'mein' });
+    render();
+  }
+  // Format am Inhalt erkennen, nicht an der Dateiendung
+  async function importText(text, sourceLabel) {
+    text = String(text || '').replace(/^\uFEFF/, '').trim();
+    if (/^BEGIN:VCALENDAR/i.test(text)) {
+      const items = parseIcal(text);
+      const total = (text.match(/^BEGIN:VEVENT\r?$/gm) || []).length;
+      return applyFavorites(matchFavorites(items.map((e) => ({ guid: e.guid, title: e.title, start: e.start, ref: e.url }))), total - items.length);
+    }
+    let obj;
+    try { obj = JSON.parse(text); } catch (err) {
+      toast(L('Das ist weder iCal noch gültiges JSON', 'This is neither iCal nor valid JSON'), 'error');
+      return;
+    }
+    if (obj && Array.isArray(obj.lectures)) {
+      return applyFavorites(matchFavorites(obj.lectures.filter((x) => x && typeof x === 'object')
+        .map((x) => ({ guid: x.lecture_id, title: x.title, start: Date.parse(x.starts_at), ref: x.slug }))));
+    }
+    return applyImport(parseImport(obj), sourceLabel);
+  }
+  async function doImport() {
+    lastDialogValue = '';
+    const c = await askChoice(L('Importieren', 'Import'), `
+      ${L('Wähle eine Datei oder füge ihren Inhalt ein: Favoriten aus dem <b>Hub</b> (.ics), Export der <b>Fahrplan-App</b> (JSON) oder ein <b>JSON-Export</b> dieser Seite.', 'Choose a file or paste its content: favorites from the <b>Hub</b> (.ics), an export from the <b>Fahrplan app</b> (JSON) or a <b>JSON export</b> from this site.')}
+      <textarea data-dlg-input data-multiline rows="5" class="${inputCls} mt-3 font-mono text-xs" aria-label="${L('Inhalt einfügen', 'Paste content')}" placeholder="BEGIN:VCALENDAR …" autocomplete="off" autocapitalize="off" spellcheck="false"></textarea>`,
+    [{ id: 'file', label: L('Datei wählen', 'Choose file'), primary: true }, { id: 'text', label: L('Text importieren', 'Import text') }, { id: null, label: L('Abbrechen', 'Cancel') }]);
+    if (c === 'file') { const inp = $('#import-file'); inp.value = ''; inp.click(); }
+    if (c === 'text') await importText(lastDialogValue, L('im Text', 'in the text'));
+  }
   $('#import-file').addEventListener('change', async (ev) => {
     const file = ev.target.files && ev.target.files[0];
     if (!file) return;
-    try {
-      const obj = JSON.parse(await file.text());
-      await applyImport(parseImport(obj), L('in der Datei', 'in the file'));
-    } catch (err) {
-      toast(L('Die Datei ist kein gültiges JSON', 'The file is not valid JSON'), 'error');
-    }
+    let text;
+    try { text = await file.text(); } catch (err) { toast(L('Die Datei ist nicht lesbar', 'The file could not be read'), 'error'); return; }
+    await importText(text, L('in der Datei', 'in the file'));
   });
 
   // Teilen: die Adresse IST der Fahrplan (#/mein?t=CODE~komme~gehe~notiz,…)
@@ -4091,7 +4163,7 @@
       const input = root.querySelector('[data-dlg-input]');
       if (input) {
         input.focus({ preventScroll: true }); input.select();
-        input.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') { ev.preventDefault(); root.querySelector('[data-dlg="0"]')?.click(); } });
+        input.addEventListener('keydown', (ev) => { if (ev.key === 'Enter' && !input.hasAttribute('data-multiline')) { ev.preventDefault(); root.querySelector('[data-dlg="0"]')?.click(); } });
       } else root.querySelector('[data-dlg="0"]')?.focus();
     });
   }
@@ -4179,7 +4251,8 @@
       <p>Missing something? Under “Advanced” you see the version, the age of the schedule, the number of events and the last sync of this device.</p>`],
     ['daten', 'download', 'Export, import, calendar', `
       <ul>
-        <li><b>Export as JSON</b> saves your plan as a file, <b>Import from JSON</b> loads it again, replacing or merging.</li>
+        <li><b>Export as JSON</b> saves your plan as a file, <b>Import</b> loads it again, replacing or merging.</li>
+        <li><b>Import</b> also reads your favorites from the <b>Hub</b> (.ics file) and the <b>Fahrplan app</b> (JSON export), as a file or pasted text. You see a preview first. Merging only adds missing talks. The file is read on your device and not uploaded; the resulting plan syncs with your group as usual.</li>
         <li><b>To calendar (.ics)</b> puts your talks into your phone or computer calendar, with your arrive/leave times. Alternatives are left out; open options are marked as tentative.</li>
         <li><b>Remove all talks</b> empties your plan; group and settings stay. All of this is in the menu under <b>Advanced</b>.</li>
         <li><b>Reset device</b> (menu, under “Advanced”) deletes everything <b>on this device</b>: selection, group, name, settings. Type “reset” to confirm. Your other devices and the group stay unchanged.</li>
@@ -4267,7 +4340,8 @@
         <p>Fehlt etwas? Unter „Erweitert“ siehst du Version, Fahrplan-Stand, Anzahl der Events und den letzten Abgleich dieses Geräts.</p>`],
       ['daten', 'download', 'Export, Import, Kalender', `
         <ul>
-          <li><b>Export als JSON</b> speichert deinen Plan als Datei, <b>Import aus JSON</b> lädt ihn wieder, als Ersatz oder zusammengeführt.</li>
+          <li><b>Export als JSON</b> speichert deinen Plan als Datei, <b>Import</b> lädt ihn wieder, als Ersatz oder zusammengeführt.</li>
+          <li><b>Import</b> liest auch deine Favoriten aus dem <b>Hub</b> (.ics-Datei) und der <b>Fahrplan-App</b> (JSON-Export), als Datei oder eingefügten Text. Vorher siehst du eine Vorschau. Zusammenführen ergänzt nur fehlende Talks. Die Datei wird auf deinem Gerät gelesen und nicht hochgeladen, der fertige Plan wird wie gewohnt mit deiner Gruppe abgeglichen.</li>
           <li><b>In Kalender (.ics)</b> legt deine Talks in deinen Handy- oder Computer-Kalender, mit deinen Komme/Gehe-Zeiten. Alternativen fehlen darin, offene Optionen sind als vorläufig markiert.</li>
           <li><b>Alle Talks entfernen</b> leert deinen Plan, Gruppe und Einstellungen bleiben. Du findest alles im Menü unter <b>Erweitert</b>.</li>
           <li><b>Gerät zurücksetzen</b> (Menü, unter „Erweitert“) löscht alles <b>auf diesem Gerät</b>: Auswahl, Gruppe, Name, Einstellungen. Zum Bestätigen „reset“ eingeben. Deine anderen Geräte und die Gruppe bleiben unverändert.</li>
