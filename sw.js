@@ -64,8 +64,15 @@ async function staleWhileRevalidate(request, cacheKey) {
   return res || new Response('Offline und nicht im Cache', { status: 503, headers: { 'Content-Type': 'text/plain; charset=utf-8' } });
 }
 
+// Kopie als solche kennzeichnen, damit die App sie nicht für frisch geladen hält
+function marked(res) {
+  const headers = new Headers(res.headers);
+  headers.set('X-Fahrplan-Cache', '1');
+  return new Response(res.body, { status: 200, headers });
+}
+
 // Erst Netz (mit Zeitlimit), sonst Cache
-async function networkFirst(request, cacheKey, timeoutMs) {
+async function networkFirst(request, cacheKey, timeoutMs, mark) {
   const cache = await caches.open(CACHE);
   try {
     const res = await Promise.race([
@@ -73,10 +80,14 @@ async function networkFirst(request, cacheKey, timeoutMs) {
       new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), timeoutMs)),
     ]);
     if (res && res.ok) cache.put(cacheKey, res.clone());
+    else if (mark) {   // z. B. 429 bei Überlastung
+      const cached = await cache.match(cacheKey);
+      if (cached) return marked(cached);
+    }
     return res;
   } catch (e) {
     const cached = await cache.match(cacheKey);
-    if (cached) return cached;
+    if (cached) return mark ? marked(cached) : cached;
     throw e;
   }
 }
@@ -98,7 +109,7 @@ self.addEventListener('fetch', (event) => {
     return;
   }
   if (req.url.startsWith(API)) {
-    event.respondWith(networkFirst(req, API, 8000));
+    event.respondWith(networkFirst(req, API, 30000, true));
     return;
   }
   if (req.url.startsWith(ESM)) {

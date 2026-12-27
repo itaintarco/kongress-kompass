@@ -90,6 +90,7 @@ app.js                App logic, routing, rendering (no framework)
 group.js              Nostr sync (ES module)
 sw.js                 Service worker
 data/schedule.js      Copy of the schedule (fallback)
+update-schedule.mjs   Refreshes that copy (Node, needs the network)
 data/venue.js         Halls, rooms and paths for the map and walking times
 data/categories.js    Hand-checked categories for events without a track
 data/demo.js          Made-up group for `?demo=1`
@@ -114,13 +115,14 @@ Routing is hash-based, `#/<view>?day=&e=&p=`. Views: `live`, `kalender`, `liste`
 
 - Source: `https://api.events.ccc.de/congress/2026/schedule.json`
 - Events without an official room are missing there. They come from `https://api.events.ccc.de/congress/2026/ical/events/` (matched by GUID, at most every 30 min) and appear in the calendar column “Ohne festen Raum”. The API docs list authentication for this endpoint, but it currently answers without; if it fails, the last loaded state stays.
-- Fetched on start, then every 10 min
-- Fallback chain: network → `localStorage` → `data/schedule.js`
+- Fetched on start, then every 10 min. If the server does not answer: retry after 30 s, then with growing delays up to 10 min, and a notice shows the age of the schedule
+- Fallback: `localStorage` or `data/schedule.js`, whichever is newer
+- Saved talks missing from the loaded schedule stay saved. If storage is full, the schedule copy is dropped before the plan
 
 Refresh the fallback:
 
 ```bash
-{ printf 'window.FAHRPLAN_FALLBACK = '; curl -sL https://api.events.ccc.de/congress/2026/schedule.json; printf ';\n'; } > data/schedule.js
+node update-schedule.mjs
 ```
 
 ---
@@ -205,7 +207,7 @@ group key (invite link)                     personal key
 |---|---|
 | Navigation | network-first, 4 s timeout |
 | Own files (`?v=N`) | stale-while-revalidate |
-| Schedule API | network-first, 8 s timeout |
+| Schedule API | network-first, 30 s timeout; the cached copy is marked with `X-Fahrplan-Cache` |
 | Tailwind, esm.sh | stale-while-revalidate |
 | `?vcheck=…` | never cached |
 
@@ -214,7 +216,7 @@ Triggers: `visibilitychange` (at most every 2 min), `online`, 8 s after start, e
 
 ### Release
 
-1. In `index.html`, set `window.APP_VERSION` **and** all five `?v=` (`data/schedule.js`, `data/venue.js`, `data/categories.js`, `app.js`, `group.js`) to the same new number (currently `74`).
+1. In `index.html`, set `window.APP_VERSION` **and** all five `?v=` (`data/schedule.js`, `data/venue.js`, `data/categories.js`, `app.js`, `group.js`) to the same new number (currently `75`).
 2. GitHub Pages: push. Own web server: run `./build.sh` and upload the contents of `build/` (only the files the site needs; the script stops if the version numbers do not match).
 
 New file names → no stale browser or CDN cache; `sw.js?v=N` registers again.

@@ -10,6 +10,7 @@
   // Enthält auch Events ohne offiziellen Raum – die fehlen in schedule.json.
   const ICAL_URL = 'https://api.events.ccc.de/congress/2026/ical/events/';
   const EXTRA_KEY = 'fahrplan40c3:extra';
+  const LOAD_MS = 40 * 1000;        // so lange darf der CCC-Server brauchen
   const EXTRA_MS = 30 * 60 * 1000;   // iCal höchstens so oft laden (ca. 1 MB)
   const LOOSE = '*';                 // Kalenderspalte „Ohne festen Raum“
   const OFFICIAL_URL = 'https://fahrplan.events.ccc.de/congress/2026/fahrplan/';
@@ -121,12 +122,26 @@
   let store = loadStore();
   // Standard ist immer „wie das System“, solange niemand selbst gewählt hat
   if (!store.settings.themeChosen) store.settings.theme = 'system';
+  // Der eigene Plan geht vor: Ist der Speicher voll (Safari: rund 2,5 Mio. Zeichen),
+  // weichen die Fahrplan-Kopien. Die lassen sich neu laden, der Plan nicht.
+  let saveWarned = false;
+  function writeStore() {
+    const put = () => localStorage.setItem(STORE_KEY, JSON.stringify({ settings: store.settings, meta: store.meta, lastP: store.lastP }));
+    try { put(); saveWarned = false; return; } catch (e) { /* voll oder gesperrt */ }
+    try {
+      localStorage.removeItem(CACHE_KEY);
+      localStorage.removeItem(EXTRA_KEY);
+      put(); saveWarned = false;
+    } catch (e) {
+      if (saveWarned) return;
+      saveWarned = true;
+      toast(L('Dein Browser speichert den Plan nicht. Sichere ihn über „Link teilen“ oder als Lesezeichen.', 'Your browser does not save the plan. Keep it with “Share link” or as a bookmark.'), 'error');
+    }
+  }
   function save() {
     if (resetting) return;
     store.lastP = encodeSel(store.sel);
-    try {
-      localStorage.setItem(STORE_KEY, JSON.stringify({ settings: store.settings, meta: store.meta, lastP: store.lastP }));
-    } catch (e) { /* privater Modus o. Ä. – die URL reicht */ }
+    writeStore();
     syncUrl();
     scheduleAutoSave();
   }
@@ -247,7 +262,7 @@
           if (packCache.key !== key) return;
           packCache.value = z.length < raw.length ? '2' + b64url(z) : '1' + key;
           syncUrl();
-          try { if (resetting) return; store.lastP = packCache.value; localStorage.setItem(STORE_KEY, JSON.stringify({ settings: store.settings, meta: store.meta, lastP: store.lastP })); } catch (e) { /* egal */ }
+          if (!resetting) { store.lastP = packCache.value; writeStore(); }
           refreshLinks();
         }).catch(() => { packCache.value = '1' + key; });
       } else {
@@ -396,11 +411,22 @@
 
   // ---------------------------------------------------------------- Daten
   let data = null;
-  let lastRaw = null;        // zuletzt benutzte schedule.json
   let extra = loadExtra();   // Events, die nur im iCal-Export stehen
+  // Eigener Stand oder mitgelieferte Kopie: was neuer ist
   function loadExtra() {
-    try { const x = JSON.parse(localStorage.getItem(EXTRA_KEY)); return Array.isArray(x) ? x : []; } catch (e) { return []; }
+    let own = null;
+    try { own = JSON.parse(localStorage.getItem(EXTRA_KEY)); } catch (e) { own = null; }
+    const copy = window.FAHRPLAN_FALLBACK_EXTRA || { at: 0, events: [] };
+    return Array.isArray(own) && (store.meta.extraAt || 0) >= copy.at ? own : copy.events;
   }
+  // Wann der CCC-Server diese Fassung erzeugt hat (steht am Ende der Versionsangabe)
+  const stampOf = (raw) => {
+    const m = /(\d{4}-\d\d-\d\d)[ T](\d\d:\d\d:\d\d)[^;]*$/.exec((raw && raw.schedule && raw.schedule.version) || '');
+    return m ? Date.parse(`${m[1]}T${m[2]}Z`) : 0;
+  };
+  // Für den Speicher: Felder weglassen, die die App nicht benutzt
+  const UNUSED = new Set(['feedback_url', 'logo', 'attachments', 'do_not_stream']);
+  const slim = (raw) => JSON.stringify(raw, (k, v) => (UNUSED.has(k) ? undefined : v));
 
   // iCal-Export lesen: nur die Felder, die wir brauchen
   function parseIcal(text) {
@@ -428,7 +454,7 @@
   // Klappt das nicht, bleibt der letzte Stand.
   async function refreshExtra(raw) {
     try {
-      const res = await fetch(ICAL_URL, { cache: 'no-cache', signal: AbortSignal.timeout(15000) });
+      const res = await fetch(ICAL_URL, { cache: 'no-cache', signal: AbortSignal.timeout(LOAD_MS) });
       if (!res.ok) return false;
       const all = parseIcal(await res.text());
       if (!all.length) return false;
@@ -437,13 +463,12 @@
       store.meta.extraAt = Date.now();
       const changed = JSON.stringify(next) !== JSON.stringify(extra);
       extra = next;
-      if (changed && !resetting) try { localStorage.setItem(EXTRA_KEY, JSON.stringify(extra)); } catch (e) { /* Speicher voll – egal */ }
+      if (!resetting) try { localStorage.setItem(EXTRA_KEY, JSON.stringify(extra)); } catch (e) { localStorage.removeItem(EXTRA_KEY); /* Speicher voll: lieber keine als eine alte Kopie */ }
       return changed;
     } catch (e) { return false; }
   }
 
   function normalize(raw) {
-    lastRaw = raw;
     const c = raw.schedule.conference;
     const trackColor = {};
     (c.tracks || []).forEach((t) => { trackColor[t.name] = t.color; });
@@ -537,13 +562,15 @@
     const speakers = [...spk.values()].sort((a, b) => a.name.localeCompare(b.name, LANG, { sensitivity: 'base' }));
 
     return {
-      title: c.title, acronym: c.acronym, version: raw.schedule.version,
+      title: c.title, acronym: c.acronym, version: raw.schedule.version, stamp: stampOf(raw),
       rooms, roomByName, tracks: c.tracks || [], days, events, byGuid, byCode, byId, byShort, byOldCode, speakers,
     };
   }
 
   // Bekommt oder verliert ein Event seinen Raum, ändert sich sein Schlüssel.
   // Hier ziehen Auswahl, Zeiten und Notizen auf den neuen Schlüssel um.
+  // Fehlt ein Event in den neuen Daten ganz, bleibt es unter seiner GUID gemerkt:
+  // Der Code allein lässt sich nicht speichern, die Auswahl ginge verloren.
   function remapSel(sel, old) {
     let changed = false;
     for (const c of Object.keys(sel)) {
@@ -551,8 +578,10 @@
       const id = /^id(\d+)$/.exec(c);
       const was = old && old.byCode[c];
       const e = data.byOldCode[c] || (id && data.byId[id[1]]) || (looseHex(c) && data.byShort[looseHex(c)]) || (was && data.byGuid[was.guid]);
-      if (!e) continue;
-      if (!sel[e.code]) sel[e.code] = sel[c];
+      const key = e ? e.code : was ? 'u' + shortOf(was.guid) : c;
+      if (key === c) continue;
+      if (!e && sel === store.sel) (store.meta.titles = store.meta.titles || {})[key] = was.title;
+      if (!sel[key]) sel[key] = sel[c];
       delete sel[c];
       changed = true;
     }
@@ -569,31 +598,66 @@
     render();
   }
 
+  // Laden: Antwortet der CCC-Server nicht, bleibt der letzte Stand sichtbar, mit
+  // Hinweis (staleNote), und die App versucht es von selbst wieder: nach 30 s,
+  // dann mit wachsendem Abstand bis 10 min, damit sie den Server nicht belastet.
+  let loading = false, loadFailed = false, retries = 0, retryTimer = 0;
+  function retryLater() {
+    clearTimeout(retryTimer);
+    const wait = Math.min(30 * 1000 * 2 ** retries++, 10 * 60 * 1000) * (0.8 + Math.random() * 0.4);
+    retryTimer = setTimeout(() => { if (document.visibilityState === 'visible') refresh(false); else retryTimer = 0; }, wait);
+  }
   async function refresh(manual) {
+    if (loading) return;
     if (!navigator.onLine && !manual) return;
+    loading = true;
+    clearTimeout(retryTimer); retryTimer = 0;
+    if (manual) renderStale();
+    let live = false, changed = false;
     try {
-      const res = await fetch(API_URL, { cache: 'no-cache' });
+      const res = await fetch(API_URL, { cache: 'no-cache', signal: AbortSignal.timeout(LOAD_MS) });
       if (!res.ok) throw new Error('HTTP ' + res.status);
       const json = await res.json();
       if (!json.schedule || !json.schedule.conference) throw new Error('Unbekanntes Format');
-      try { if (!resetting) localStorage.setItem(CACHE_KEY, JSON.stringify(json)); } catch (e) { /* Speicher voll – egal */ }
-      store.meta.fetchedAt = Date.now();
+      // Der Service Worker liefert ohne Antwort vom Server seine Kopie. Die zählt
+      // nicht als neu geladen und ersetzt nie eine neuere Fassung.
+      live = !res.headers.get('X-Fahrplan-Cache');
+      if (data && (stampOf(json) < data.stamp || (!live && stampOf(json) === data.stamp))) throw new Error('Kopie');
       const newVersion = !data || data.version !== json.schedule.version;
-      const due = manual || newVersion || Date.now() - (store.meta.extraAt || 0) > EXTRA_MS;
-      const newExtra = due ? await refreshExtra(json) : false;
-      save();
-      if (newVersion || newExtra) {
-        const hadData = !!data;
-        setData(json);
-        if (hadData) toast(L('Fahrplan aktualisiert', 'Schedule updated'));
-      } else {
-        renderSidebar();
-        if (manual) toast(L('Fahrplan ist aktuell', 'Schedule is up to date'));
+      const hadData = !!data;
+      if (newVersion && !resetting) try { localStorage.setItem(CACHE_KEY, slim(json)); } catch (e) { /* Speicher voll – egal */ }
+      if (live) store.meta.fetchedAt = Date.now();
+      if (newVersion) { setData(json); changed = hadData; }
+      if (live) {
+        const due = manual || newVersion || Date.now() - (store.meta.extraAt || 0) > EXTRA_MS;
+        if (due && await refreshExtra(json)) { setData(json); changed = hadData; }
       }
+      save();
     } catch (err) {
-      if (manual) toast(L('Kein Netz – du siehst den zuletzt geladenen Fahrplan', 'No connection – showing the last loaded schedule'), 'warn');
+      live = false;
       if (!data) $('#view').innerHTML = `<div class="p-8 text-center">${L('Der Fahrplan konnte nicht geladen werden.', 'The schedule could not be loaded.')}</div>`;
     }
+    loading = false;
+    loadFailed = !live;
+    if (live) retries = 0; else retryLater();
+    renderSidebar();
+    renderStale();
+    if (route.view === 'mein' && missing().length) render();
+    if (changed) toast(L('Fahrplan aktualisiert', 'Schedule updated'));
+    else if (manual && live) toast(L('Fahrplan ist aktuell', 'Schedule is up to date'));
+    else if (manual) toast(navigator.onLine ? L('Der CCC-Server antwortet gerade nicht', 'The CCC server is not responding right now') : L('Kein Netz – du siehst den zuletzt geladenen Fahrplan', 'No connection – showing the last loaded schedule'), 'warn');
+  }
+  const dataStand = () => (loadFailed || !store.meta.fetchedAt ? data && data.stamp : store.meta.fetchedAt);
+  // Hinweis über der Ansicht, solange der Fahrplan nicht neu geladen werden konnte
+  function renderStale() {
+    const host = $('#stale');
+    if (!host) return;
+    host.innerHTML = !data || !loadFailed || DEMO || !['live', 'kalender', 'liste', 'mein'].includes(route.view) ? '' : `
+      <div role="status" class="mx-3 mt-3 flex items-center gap-2 rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-sm sm:mx-5 dark:border-amber-500/40 dark:bg-amber-500/10">
+        ${icon('alert', 'size-4 text-amber-600')}
+        <span class="min-w-0 flex-1">${L(`Fahrplan vom ${fStamp.format(data.stamp)}. ${navigator.onLine ? 'Der CCC-Server antwortet nicht' : 'Du bist offline'}, Neues kann fehlen.`, `Schedule from ${fStamp.format(data.stamp)}. ${navigator.onLine ? 'The CCC server is not responding' : 'You are offline'}, new entries may be missing.`)}</span>
+        <button type="button" data-action="refresh" ${loading ? 'disabled' : ''} class="${btnSoft} shrink-0 py-1">${loading ? L('Lädt …', 'Loading …') : L('Erneut laden', 'Try again')}</button>
+      </div>`;
   }
 
   // ---------------------------------------------------------------- Auswahl
@@ -898,7 +962,7 @@
           ? 'bg-white text-slate-900 shadow-sm dark:bg-ink-700 dark:text-white'
           : 'text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white'}">${icon(t.icon, 'size-4')}${t.short}</button>`;
     }).join('');
-    const fetched = store.meta.fetchedAt ? fStamp.format(store.meta.fetchedAt) : '–';
+    const fetched = dataStand() ? fStamp.format(dataStand()) : '–';
     const curLang = store.settings.lang === 'de' || store.settings.lang === 'en' ? store.settings.lang : 'auto';
     const langBtns = LANGS.map((x) => `<button type="button" data-action="lang" data-lang="${x.id}" title="${x.label}"
         class="flex-1 rounded-md px-1 py-1 text-[11px] transition-colors ${curLang === x.id
@@ -1620,6 +1684,7 @@
   function renderMine() {
     const list = myEvents();
     const miss = missing();
+    const unsure = loadFailed || loading || !navigator.onLine;   // vielleicht nur noch nicht geladen
     const states = myStates();
     const t = now();
     const skipped = list.filter((e) => states[e.guid].st === 'skip');
@@ -1690,10 +1755,13 @@
     const missBox = miss.length ? `
       <div class="mt-4 rounded-xl border border-amber-300 bg-amber-50 p-3 text-sm dark:border-amber-500/40 dark:bg-amber-500/10">
         <div class="flex items-start gap-2">${icon('alert', 'size-4 mt-0.5 text-amber-600')}
-          <div class="flex-1"><strong>${L(`${miss.length} gewählte${miss.length > 1 ? '' : 'r'} Talk${miss.length > 1 ? 's sind' : ' ist'} nicht mehr im Fahrplan:`, `${miss.length} selected talk${miss.length > 1 ? 's are' : ' is'} no longer in the schedule:`)}</strong>
-            <ul class="mt-1 list-disc pl-5">${miss.map((c) => `<li>Code <code>${esc(c)}</code>${store.sel[c].note ? ` <span class="opacity-70">(${esc(store.sel[c].note)})</span>` : ''}</li>`).join('')}</ul>
+          <div class="min-w-0 flex-1"><strong>${unsure
+            ? L(`${miss.length} ${miss.length > 1 ? 'gemerkte Talks fehlen' : 'gemerkter Talk fehlt'} im geladenen Fahrplan:`, `${miss.length} saved talk${miss.length > 1 ? 's are' : ' is'} missing from the loaded schedule:`)
+            : L(`${miss.length} gewählte${miss.length > 1 ? '' : 'r'} Talk${miss.length > 1 ? 's sind' : ' ist'} nicht mehr im Fahrplan:`, `${miss.length} selected talk${miss.length > 1 ? 's are' : ' is'} no longer in the schedule:`)}</strong>
+            <ul class="mt-1 list-disc pl-5">${miss.map((c) => `<li class="wrap-anywhere">${(store.meta.titles || {})[c] ? esc(store.meta.titles[c]) : `Code <code>${esc(c)}</code>`}${store.sel[c].note ? ` <span class="opacity-70">(${esc(store.sel[c].note)})</span>` : ''}</li>`).join('')}</ul>
+            ${unsure ? `<p class="mt-1">${L('Sie bleiben gespeichert und erscheinen wieder, sobald der neue Fahrplan geladen ist.', 'They stay saved and show up again once the new schedule has loaded.')}</p>` : ''}
           </div>
-          <button type="button" data-action="drop-missing" class="${btnSoft} py-1">${L('Entfernen', 'Remove')}</button>
+          ${unsure ? '' : `<button type="button" data-action="drop-missing" class="${btnSoft} py-1">${L('Entfernen', 'Remove')}</button>`}
         </div>
       </div>` : '';
 
@@ -2429,7 +2497,8 @@
       const ref = typeof it === 'string' ? { guid: it, code: it } : (it || {});
       const e = data.byGuid[ref.guid] || data.byCode[ref.code] || data.byOldCode[ref.code] || data.byGuid[ref.id] || data.byCode[ref.id];
       if (!e) {
-        const code = typeof ref.code === 'string' && /^[A-Za-z0-9_-]+$/.test(ref.code) ? ref.code : null;
+        // So merken, dass der Eintrag gespeichert bleibt und später gefunden wird
+        const code = /^[0-9a-f-]{36}$/i.test(ref.guid || '') ? 'u' + shortOf(ref.guid) : /^\d+$/.test(ref.code || '') ? 'id' + ref.code : typeof ref.code === 'string' && /^[A-Za-z0-9_-]+$/.test(ref.code) ? ref.code : null;
         if (code) out[code] = { a: 0, l: null, note: typeof ref.note === 'string' ? ref.note : '' };
         unknown++;
         continue;
@@ -3622,6 +3691,7 @@
       </ul>`],
     ['offline', 'monitor', 'Offline and as an app', `
       <p>After the first visit the page also works <b>without internet</b>, with the last loaded schedule. When the network is back, it updates itself.</p>
+      <p>If the CCC server does not respond, a note at the top shows how old your schedule is. The app keeps trying on its own, or tap <b>Try again</b>. Saved talks stay saved, even if they are still missing from the loaded schedule.</p>
       <p>On a phone you can add it like an app via “Share → Add to Home Screen”.</p>
       <ul>
         <li><b>Without a group:</b> first open your plan in Safari and <i>then</i> add the page – your plan lives in the link and comes along.</li>
@@ -3704,6 +3774,7 @@
         </ul>`],
       ['offline', 'monitor', 'Offline und als App', `
         <p>Nach dem ersten Öffnen funktioniert die Seite <b>auch ohne Internet</b>, mit dem zuletzt geladenen Fahrplan. Ist wieder Netz da, aktualisiert sie sich von selbst.</p>
+        <p>Antwortet der CCC-Server nicht, steht oben, von wann dein Fahrplan ist. Die App versucht es von selbst weiter, oder du tippst auf <b>Erneut laden</b>. Gemerkte Talks bleiben gespeichert, auch wenn sie im geladenen Fahrplan noch fehlen.</p>
         <p>Am Handy kannst du sie über „Teilen → Zum Home-Bildschirm“ wie eine App ablegen.</p>
         <ul>
           <li><b>Ohne Gruppe:</b> Öffne zuerst deinen Plan in Safari und füge die Seite <i>dann</i> hinzu – dein Plan steckt im Link und kommt mit.</li>
@@ -3738,6 +3809,7 @@
     renderSidebar();
     renderTopbar();
     renderBottomNav();
+    renderStale();
     if (!data) {
       $('#view').innerHTML = '<div class="grid h-64 place-items-center text-slate-500">' + L('Fahrplan wird geladen …', 'Loading schedule …') + '</div>';
       return;
@@ -3938,7 +4010,7 @@
   // Gruppe: jede Minute im Hintergrund abgleichen, solange die Seite sichtbar ist
   setInterval(() => syncSoon(SYNC_MS - 5000), SYNC_MS);
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible') { applyTheme(); render(); syncSoon(15 * 1000); }
+    if (document.visibilityState === 'visible') { applyTheme(); render(); syncSoon(15 * 1000); if (loadFailed && !retryTimer) refresh(false); }
   });
 
   // ---------------------------------------------------------------- Neue Version?
@@ -4009,7 +4081,8 @@
     applyTheme();
     let initial = null;
     try { const c = localStorage.getItem(CACHE_KEY); if (c) initial = JSON.parse(c); } catch (e) { initial = null; }
-    if (!initial || !initial.schedule) initial = window.FAHRPLAN_FALLBACK || null;
+    const copy = window.FAHRPLAN_FALLBACK || null;
+    if (!initial || !initial.schedule || (copy && stampOf(copy) > stampOf(initial))) initial = copy;
     if (initial) data = normalize(initial);
     parseHash();
     if (data) {
