@@ -146,8 +146,8 @@ prefix: 1 = raw, 2 = deflate
 
 Per talk: ID delta to the previous ID, flags (1 = times, 2 = note, 4 = picked, 8 = skipped), optional arrive/leave (minutes from start), note (UTF-8).
 Versions before 61 ignore the “picked” flag and drop it when they save, versions before 63 do the same with “skipped”.
-Events without an official room have no numeric ID, and the dates of a repeated event share one. Both follow in an optional second section: count, then per event the first 6 bytes of the GUID, flags, times and note as above. Versions before 59 ignore that section.
-Rule of thumb: 31 talks with notes ≈ 100 characters. The legacy format `t=CODE~arrive~leave~note,…` is still read.
+Numeric IDs are not unique, each sub-programme counts on its own. Since version 76 all talks are therefore written to a second section: count, then per event the first 6 bytes of the GUID, flags, times and note as above. The first section is still read; it is only written for IDs from old links that match no event or several. If an old ID matches several events, “My schedule” asks which one was meant. Versions before 59 ignore the second section.
+Rule of thumb: about 9 characters per talk, plus times and notes. The legacy format `t=CODE~arrive~leave~note,…` is still read.
 
 ---
 
@@ -216,7 +216,7 @@ Triggers: `visibilitychange` (at most every 2 min), `online`, 8 s after start, e
 
 ### Release
 
-1. In `index.html`, set `window.APP_VERSION` **and** all five `?v=` (`data/schedule.js`, `data/venue.js`, `data/categories.js`, `app.js`, `group.js`) to the same new number (currently `75`).
+1. In `index.html`, set `window.APP_VERSION` **and** all five `?v=` (`data/schedule.js`, `data/venue.js`, `data/categories.js`, `app.js`, `group.js`) to the same new number (currently `76`).
 2. GitHub Pages: push. Own web server: run `./build.sh` and upload the contents of `build/` (only the files the site needs; the script stops if the version numbers do not match).
 
 New file names → no stale browser or CDN cache; `sw.js?v=N` registers again.

@@ -150,8 +150,10 @@
   // Binär: Anzahl, dann pro Talk (nach ID sortiert) der Abstand zur vorigen
   // Talk-ID, Flags, optional komme/gehe (Minuten ab Beginn) und Notiz (UTF-8).
   // Flags: 1 = komme/gehe, 2 = Notiz, 4 = festgelegt, 8 = übersprungen (ältere Versionen übergehen das).
-  // Events ohne festen Raum und wiederholte Events haben keine (eindeutige) Zahlen-ID. Sie folgen in einem zweiten
-  // Abschnitt: Anzahl, dann je 6 Byte vom Anfang der GUID, sonst wie oben.
+  // Die Zahlen-IDs sind nicht eindeutig: Jedes Teilprogramm zählt für sich. Darum stehen
+  // seit Version 76 alle Talks im zweiten Abschnitt: Anzahl, dann je 6 Byte vom Anfang der
+  // GUID, sonst wie oben. Der erste enthält nur noch IDs aus alten Links, die (noch) zu
+  // keinem oder zu mehreren Events passen.
   // Ältere App-Versionen lesen nur den ersten Abschnitt und ignorieren den Rest.
   // Alle Zahlen als Varint (1 Byte bis 127). Danach deflate über den im Browser
   // eingebauten CompressionStream, falls das kürzer ist. Ergebnis: Base64url.
@@ -173,14 +175,14 @@
   const canDeflate = typeof CompressionStream === 'function' && typeof DecompressionStream === 'function';
 
   function selKeyToId(key) {
-    const e = data && data.byCode[key];
-    if (e && Number.isFinite(e.id)) return e.id;
+    if (data && data.byCode[key]) return null;
     const m = /^id(\d+)$/.exec(key);
     return m ? +m[1] : null;
   }
   // Events ohne Zahlen-ID: Schlüssel „u“ + die ersten 12 Hex-Zeichen der GUID
   const shortOf = (guid) => String(guid || '').replace(/-/g, '').slice(0, 12).toLowerCase();
   const looseHex = (key) => (/^u([0-9a-f]{12})$/.exec(key) || [])[1] || null;
+  const hexOf = (key) => { const e = data && data.byCode[key]; return e ? shortOf(e.guid) : looseHex(key); };
   function packSel(sel) {
     const out = [];
     const v = (n) => { n = Math.max(0, Math.floor(n) || 0); while (n > 127) { out.push((n & 127) | 128); n = Math.floor(n / 128); } out.push(n); };
@@ -202,11 +204,10 @@
     v(entries.length);
     let prev = 0;
     for (const { id, s, e } of entries) { v(id - prev); prev = id; body(s, e); }
-    const loose = Object.keys(sel).filter((k) => selKeyToId(k) === null && looseHex(k)).sort();
+    const loose = Object.keys(sel).map((k) => [hexOf(k), k]).filter(([hex]) => hex).sort((x, y) => (x[0] < y[0] ? -1 : 1));
     if (loose.length) {
       v(loose.length);
-      for (const k of loose) {
-        const hex = looseHex(k);
+      for (const [hex, k] of loose) {
         for (let i = 0; i < 12; i += 2) out.push(parseInt(hex.slice(i, i + 2), 16));
         body(sel[k], data && data.byCode[k]);
       }
@@ -474,7 +475,7 @@
     (c.tracks || []).forEach((t) => { trackColor[t.name] = t.color; });
     const rooms = (c.rooms || []).map((r) => ({
       name: r.name, slug: r.slug, type: r.type, capacity: r.capacity,
-      hall: ((EN ? r.description_en || r.description_de : r.description_de || r.description_en) || '').trim(),
+      hall: ((EN ? r.description_en || r.description_de : r.description_de || r.description_en) || '').replace(/https?:\/\/\S+/g, '').trim(),   // manche Räume haben hier nur einen Link
     }));
     const roomByName = {};
     rooms.forEach((r) => { roomByName[r.name] = r; });
@@ -544,7 +545,11 @@
     // kennen nur Code oder ID: Die führen wie bisher zum letzten Termin.
     const byGuid = {}, byCode = {};
     const byId = {}, byShort = {}, byOldCode = {};
-    const perCode = {};
+    // Teilen sich verschiedene Events eine Zahlen-ID, lässt sich ein alter Eintrag nicht
+    // zuordnen. Die App rät nicht, sondern fragt (sameId, siehe whichBox).
+    const perCode = {}, sameId = {};
+    events.forEach((e) => { if (Number.isFinite(e.id)) (sameId[e.id] = sameId[e.id] || []).push(e); });
+    Object.keys(sameId).forEach((id) => { if (new Set(sameId[id].map((e) => e.code)).size < 2) delete sameId[id]; });
     events.forEach((e) => { perCode[e.code] = (perCode[e.code] || 0) + 1; });
     events.forEach((e) => {
       if (perCode[e.code] < 2) return;
@@ -553,6 +558,7 @@
       e.code = 'u' + shortOf(e.guid); e.id = null;
     });
     events.forEach((e) => { byGuid[e.guid] = e; byShort[shortOf(e.guid)] = e; byCode[e.code] = e; if (Number.isFinite(e.id)) byId[e.id] = e; });
+    Object.keys(sameId).forEach((id) => { delete byId[id]; });
 
     const spk = new Map();
     events.forEach((e) => e.persons.forEach((p) => {
@@ -563,7 +569,7 @@
 
     return {
       title: c.title, acronym: c.acronym, version: raw.schedule.version, stamp: stampOf(raw),
-      rooms, roomByName, tracks: c.tracks || [], days, events, byGuid, byCode, byId, byShort, byOldCode, speakers,
+      rooms, roomByName, tracks: c.tracks || [], days, events, byGuid, byCode, byId, byShort, byOldCode, sameId, speakers,
     };
   }
 
@@ -577,7 +583,7 @@
       if (data.byCode[c]) continue;
       const id = /^id(\d+)$/.exec(c);
       const was = old && old.byCode[c];
-      const e = data.byOldCode[c] || (id && data.byId[id[1]]) || (looseHex(c) && data.byShort[looseHex(c)]) || (was && data.byGuid[was.guid]);
+      const e = (was && data.byGuid[was.guid]) || data.byOldCode[c] || (id && data.byId[id[1]]) || (looseHex(c) && data.byShort[looseHex(c)]);
       const key = e ? e.code : was ? 'u' + shortOf(was.guid) : c;
       if (key === c) continue;
       if (!e && sel === store.sel) (store.meta.titles = store.meta.titles || {})[key] = was.title;
@@ -680,7 +686,23 @@
     return Object.keys(store.sel).map((c) => data.byCode[c]).filter(Boolean)
       .sort((x, y) => win(x).from - win(y).from);
   }
-  const missing = () => Object.keys(store.sel).filter((c) => !data.byCode[c]);
+  // Alte Einträge, deren Nummer inzwischen zu mehreren Events passt
+  const candidates = (c) => { const m = /^id(\d+)$/.exec(c); return (m && !data.byCode[c] && data.sameId[m[1]]) || null; };
+  const unclear = () => Object.keys(store.sel).filter(candidates);
+  const missing = () => Object.keys(store.sel).filter((c) => !data.byCode[c] && !candidates(c));
+  // Zwei Auswahlen zusammenführen: Eigene Notizen, Zeiten und Entscheidungen bleiben,
+  // nur was hier fehlt, kommt aus der anderen dazu.
+  function mergeSel(mine, other) {
+    const out = Object.assign({}, mine);
+    for (const [c, o] of Object.entries(other)) {
+      const m = mine[c];
+      if (!m) { out[c] = o; continue; }
+      const e = data.byCode[c];
+      const full = !(m.a > 0) && (m.l === null || m.l === undefined || (e && m.l >= e.dur));
+      out[c] = Object.assign({}, m, full && { a: o.a, l: o.l }, !(m.note || '').trim() && { note: o.note || '' });
+    }
+    return out;
+  }
   // Überschneidungen sind erlaubt: Man merkt sich mehrere Talks und legt sich
   // später fest. Zustand je gewähltem Talk:
   //   plain  nichts Festes oder Offenes zur selben Zeit
@@ -856,7 +878,7 @@
           [{ id: 'replace', label: L('Ersetzen', 'Replace'), primary: true }, { id: 'merge', label: L('Zusammenführen', 'Merge') }, { id: null, label: L('Behalten', 'Keep mine') }])
         : 'replace';
       if (choice === 'replace') store.sel = other;
-      else if (choice === 'merge') store.sel = Object.assign({}, store.sel, other);
+      else if (choice === 'merge') store.sel = mergeSel(store.sel, other);
     }
     parseHash();
     if (!route.e) modalPushed = false;
@@ -1661,6 +1683,31 @@
   // Einen kopierten Link dieser Seite übernehmen (Plan-, Geräte- oder Einladungslink)
   // joinOnly: nur Einladungs- oder Geräte-Links (mit Gruppenschlüssel g=)
   // Kein Zugriff auf die Zwischenablage: immer direkt das Eingabefeld zeigen
+  // Talks aus einer Code-Liste dazunehmen, vorher die gefundenen Titel zeigen
+  async function addCodes(codes) {
+    const add = {}, found = [];
+    let ask = 0, gone = 0;
+    for (const c of codes) {
+      const e = data.byCode[c] || (looseHex(c) ? data.byShort[looseHex(c)] : data.byId[c.slice(2)]);
+      add[e ? e.code : c] = { a: 0, l: null, note: '' };
+      if (e) found.push(e); else if (candidates(c)) ask++; else gone++;
+    }
+    found.sort((x, y) => x.start - y.start);
+    const more = [
+      ask && L(`${ask} ${ask > 1 ? 'Nummern gehören' : 'Nummer gehört'} zu mehreren Veranstaltungen. Danach fragt dich „Mein Fahrplan“.`, `${ask} number${ask > 1 ? 's belong' : ' belongs'} to several events. “My schedule” will ask you which one.`),
+      gone && L(`${gone} ${gone > 1 ? 'Codes stehen' : 'Code steht'} nicht im geladenen Fahrplan. Sie bleiben gemerkt, falls sie später auftauchen.`, `${gone} code${gone > 1 ? 's are' : ' is'} not in the loaded schedule. Saved anyway in case they show up later.`),
+    ].filter(Boolean);
+    const ok = await askChoice(L(`${codes.length} ${codes.length > 1 ? 'Talks' : 'Talk'} übernehmen?`, `Add ${codes.length} talk${codes.length > 1 ? 's' : ''}?`),
+      `<p>${L('Sie kommen zu deinem Fahrplan dazu. Deine Notizen und Zeiten bleiben.', 'They are added to your schedule. Your notes and times stay.')}</p>
+       ${more.map((x) => `<p class="mt-2 text-amber-700 dark:text-amber-400">${x}</p>`).join('')}
+       <ul class="mt-2 space-y-1">${found.map((e) => `<li class="wrap-anywhere"><span class="font-semibold">${esc(fWeekdayShort.format(e.start))} ${hm(e.start)}</span> ${esc(e.title)}</li>`).join('')}</ul>`,
+      [{ id: 'ok', label: L('Übernehmen', 'Add'), primary: true }, { id: null, label: L('Abbrechen', 'Cancel') }]);
+    if (!ok) return;
+    store.sel = mergeSel(store.sel, add);
+    withDur(); save();
+    go({ view: 'mein' }); render();
+    toast(L(`${found.length} Talks übernommen`, `${found.length} talks added`));
+  }
   async function pasteLink(joinOnly = false) {
     const parse = (t) => {
       const m = String(t || '').trim().match(/#\/?[a-z]+\?[^\s]*/);
@@ -1668,14 +1715,19 @@
       return m && (joinOnly ? /(^|&)gs?=/ : /(^|[?&])(p|t|gs?)=/).test(q) ? m[0] : null;
     };
     lastDialogValue = '';
+    // Statt eines Links geht auch eine Liste von Codes (id123, u + 12 Zeichen), wie die
+    // App sie bei fehlenden Talks anzeigt
+    const codesIn = (txt) => [...new Set(String(txt || '').toLowerCase().split(/[^0-9a-z]+/).filter((x) => /^(id\d{1,9}|u[0-9a-f]{12})$/.test(x)))];
     const ok = await askChoice(joinOnly ? L('Gruppe beitreten', 'Join group') : L('Link einfügen', 'Paste link'),
         `${joinOnly
           ? L('Füge den <b>Einladungslink</b> deiner Gruppe ein. Bist du schon in der Gruppe und willst nur dieses Gerät verbinden, nimm deinen Link „Für mich – aufs Handy“.', 'Paste your group’s <b>invite link</b>. If you are already in the group and only want to connect this device, use your “For me – to my phone” link.')
-          : L('Füge hier einen Link dieser Seite ein: „Für mich – aufs Handy“, einen Fahrplan-Link oder eine Einladung.', 'Paste a link from this site here: “For me – to my phone”, a schedule link or an invite.')}
-         <input data-dlg-input class="${inputCls} mt-3 font-mono text-xs" placeholder="https://…#/mein?…" autocomplete="off" autocapitalize="off" spellcheck="false">`,
+          : L('Füge hier einen Link dieser Seite ein: „Für mich – aufs Handy“, einen Fahrplan-Link oder eine Einladung. Eine Liste mit Codes wie <code>id123</code> geht auch.', 'Paste a link from this site here: “For me – to my phone”, a schedule link or an invite. A list of codes like <code>id123</code> works too.')}
+         <textarea data-dlg-input rows="3" class="${inputCls} mt-3 font-mono text-xs" placeholder="https://…#/mein?…" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"></textarea>`,
         [{ id: 'ok', label: L('Übernehmen', 'Apply'), primary: true }, { id: null, label: L('Abbrechen', 'Cancel') }]);
     if (!ok) return;
     const frag = parse(lastDialogValue);
+    const codes = frag || joinOnly ? [] : codesIn(lastDialogValue);
+    if (codes.length) { await addCodes(codes); return; }
     if (!frag) { toast(joinOnly ? L('Das ist kein Einladungslink – bitte den ganzen Link kopieren', 'That is not an invite link – please copy the whole link') : L('Das ist kein Link dieser Seite – bitte den ganzen Link kopieren', 'That is not a link from this site – please copy the whole link'), 'warn'); return; }
     history.replaceState(null, '', location.pathname + location.search + '#/mein');   // kein eigener Eintrag → wird als fremder Link behandelt
     location.hash = frag;
@@ -1752,6 +1804,16 @@
         </div>
       </div>`;
 
+    const whichBox = unclear().map((c) => `
+      <div class="mt-4 rounded-xl border border-amber-300 bg-amber-50 p-3 text-sm dark:border-amber-500/40 dark:bg-amber-500/10">
+        <strong>${L('Welchen Termin hattest du gemerkt?', 'Which event did you save?')}</strong>
+        <p class="mt-0.5">${L(`Die Nummer ${esc(c.slice(2))} gehört im Fahrplan inzwischen zu mehreren Veranstaltungen.`, `Number ${esc(c.slice(2))} now belongs to several events in the schedule.`)}${store.sel[c].note ? ` <span class="opacity-70">(${esc(store.sel[c].note)})</span>` : ''}</p>
+        <div class="mt-2 grid gap-1.5">
+          ${candidates(c).map((e) => `<button type="button" data-action="which" data-key="${esc(c)}" data-guid="${esc(e.guid)}" class="${btnSoft} w-full justify-start! py-2 text-left">
+            <span class="min-w-0 wrap-anywhere">${esc(e.title)}<span class="block text-xs font-normal text-slate-500 dark:text-slate-400">${esc(fWeekdayShort.format(e.start))} ${hm(e.start)} · ${esc(e.room)}</span></span></button>`).join('')}
+          <button type="button" data-action="which" data-key="${esc(c)}" class="${btnGhost} py-1.5">${L('Keinen davon, entfernen', 'None of these, remove')}</button>
+        </div>
+      </div>`).join('');
     const missBox = miss.length ? `
       <div class="mt-4 rounded-xl border border-amber-300 bg-amber-50 p-3 text-sm dark:border-amber-500/40 dark:bg-amber-500/10">
         <div class="flex items-start gap-2">${icon('alert', 'size-4 mt-0.5 text-amber-600')}
@@ -1785,7 +1847,7 @@
         ${list.length ? `<div class="mt-3">${renderNowCard(false)}</div>` : ''}
         ${othersCard()}
         ${appWelcome()}
-        ${changedBox}${missBox}
+        ${changedBox}${whichBox}${missBox}
         ${list.length ? daySections : empty}
       </div>`;
   }
@@ -1844,9 +1906,9 @@
           <div class="min-w-0 flex-1">
             <div class="flex flex-wrap items-center gap-x-2 gap-y-0.5">
               ${state === 'now' ? `<span class="rounded bg-red-500 px-1.5 text-[11px] font-bold text-white">${L('JETZT', 'NOW')}</span>` : ''}
-              <span class="inline-flex items-center gap-1 text-sm font-semibold text-slate-700 dark:text-slate-200">${icon('pin', 'size-3.5')}${roomLink(e.room)}</span>
+              <span class="inline-flex min-w-0 max-w-full items-center gap-1 text-sm font-semibold wrap-anywhere text-slate-700 dark:text-slate-200">${icon('pin', 'size-3.5')}<span class="min-w-0">${roomLink(e.room)}</span></span>
             </div>
-            <h3 class="mt-0.5 font-semibold leading-snug text-pretty">${esc(e.title)}</h3>
+            <h3 class="mt-0.5 font-semibold leading-snug text-pretty wrap-anywhere">${esc(e.title)}</h3>
             ${e.persons.length ? `<p class="text-sm text-slate-600 dark:text-slate-400">${speakersLine(e)}</p>` : ''}
             <div class="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-500 dark:text-slate-400">
               <span>Talk ${hm(e.start)}–${endHm(e.start, e.end)}</span>${isLong(w) ? `<span>${L('mehrtägig, zählt nicht als Zeit im Saal', 'several days, not counted as time in the hall')}</span>` : ''}
@@ -2525,7 +2587,7 @@
         [{ id: 'merge', label: L('Zusammenführen', 'Merge'), primary: true }, { id: 'replace', label: L('Ersetzen', 'Replace') }, { id: null, label: L('Abbrechen', 'Cancel') }]);
       if (!mode) return;
     }
-    store.sel = mode === 'merge' ? Object.assign({}, store.sel, result.sel) : result.sel;
+    store.sel = mode === 'merge' ? mergeSel(store.sel, result.sel) : result.sel;
     if (result.settings && Array.isArray(result.settings.hiddenRooms) && mode === 'replace') store.settings.hiddenRooms = result.settings.hiddenRooms;
     save();
     toast(L(`${result.count} Talks importiert${result.unknown ? ` (${result.unknown} unbekannt)` : ''}`, `${result.count} talks imported${result.unknown ? ` (${result.unknown} unknown)` : ''}`));
@@ -3692,6 +3754,7 @@
     ['offline', 'monitor', 'Offline and as an app', `
       <p>After the first visit the page also works <b>without internet</b>, with the last loaded schedule. When the network is back, it updates itself.</p>
       <p>If the CCC server does not respond, a note at the top shows how old your schedule is. The app keeps trying on its own, or tap <b>Try again</b>. Saved talks stay saved, even if they are still missing from the loaded schedule.</p>
+      <p>If the app only shows codes like <code>id123</code>, copy the list and enter it again under <b>Paste link</b>, also on another device.</p>
       <p>On a phone you can add it like an app via “Share → Add to Home Screen”.</p>
       <ul>
         <li><b>Without a group:</b> first open your plan in Safari and <i>then</i> add the page – your plan lives in the link and comes along.</li>
@@ -3775,6 +3838,7 @@
       ['offline', 'monitor', 'Offline und als App', `
         <p>Nach dem ersten Öffnen funktioniert die Seite <b>auch ohne Internet</b>, mit dem zuletzt geladenen Fahrplan. Ist wieder Netz da, aktualisiert sie sich von selbst.</p>
         <p>Antwortet der CCC-Server nicht, steht oben, von wann dein Fahrplan ist. Die App versucht es von selbst weiter, oder du tippst auf <b>Erneut laden</b>. Gemerkte Talks bleiben gespeichert, auch wenn sie im geladenen Fahrplan noch fehlen.</p>
+        <p>Zeigt die App nur Codes wie <code>id123</code> an, kannst du die Liste kopieren und unter <b>Link einfügen</b> wieder eingeben, auch auf einem anderen Gerät.</p>
         <p>Am Handy kannst du sie über „Teilen → Zum Home-Bildschirm“ wie eine App ablegen.</p>
         <ul>
           <li><b>Ohne Gruppe:</b> Öffne zuerst deinen Plan in Safari und füge die Seite <i>dann</i> hinzu – dein Plan steckt im Link und kommt mit.</li>
@@ -3926,6 +3990,14 @@
     unskip: (t) => setSkip([data.byGuid[t.dataset.guid]], false),
     'live-person': (t) => { livePk = t.dataset.pk; render({ scroll: true }); },
     alts: (t) => { const g = t.dataset.guid; altOpen.has(g) ? altOpen.delete(g) : altOpen.add(g); render(); },
+    // Unklarer alter Eintrag: der gewählte Termin übernimmt Zeiten und Notiz
+    which: (el) => {
+      const c = el.dataset.key, e = data.byGuid[el.dataset.guid], was = store.sel[c];
+      if (!was) return;
+      delete store.sel[c];
+      if (e) store.sel = mergeSel(store.sel, { [e.code]: was });
+      withDur(); save(); render();
+    },
     'drop-missing': () => { missing().forEach((g) => delete store.sel[g]); save(); render(); },
     'reset-window': () => { const e = data.byGuid[route.e]; if (e) { store.sel[e.code].a = 0; store.sel[e.code].l = e.dur; save(); render(); } },
   };
