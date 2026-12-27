@@ -35,9 +35,9 @@ Group sync works on the demo too: **Group → Create group** creates your own en
 | Area | Scope |
 |---|---|
 | Calendar | Rooms as columns, days, room filter, “now” line, highlight own talks |
-| List | Full-text search, filters day / main programme or everything else / category (tracks, plus workshops, meetups, podcasts, games … outside the main programme) / room / language / “only mine” |
+| List | Starts at the current time; full-text search, filters day / main programme or everything else / category (tracks, plus workshops, meetups, podcasts, games … outside the main programme) / room / language / “only mine” |
 | Live Schedule | View for on the go: the current and the next slot with all saved options, pick one (hides the alternatives) or skip, when to leave, switch between group members |
-| My schedule | Talks per day, now / next, where the others are, breaks, room changes; save several talks for the same time, pick one later, keep the rest as alternatives |
+| My schedule | Starts at the current time; talks per day, now / next, where the others are, breaks, room changes; save several talks for the same time, pick one later, keep the rest as alternatives |
 | Map | Vector map of the venue: tap a room for its location and what is on, estimated walking time between rooms, marks the room of your next talk |
 | Statistics | Minutes per category, day, room and language, walking time, talk buddies (group members with the most shared talks) |
 | Times | Arrive / leave per talk, notes |
@@ -114,10 +114,10 @@ Routing is hash-based, `#/<view>?day=&e=&p=`. Views: `live`, `kalender`, `liste`
 ## Schedule data
 
 - Source: `https://api.events.ccc.de/congress/2026/schedule.json`
-- Events without an official room are missing there. They come from `https://api.events.ccc.de/congress/2026/ical/events/` (matched by GUID, at most every 30 min) and appear in the calendar column “Ohne festen Raum”. The API docs list authentication for this endpoint, but it currently answers without; if it fails, the last loaded state stays.
-- Fetched on start, then every 10 min. If the server does not answer: retry after 30 s, then with growing delays up to 10 min, and a notice shows the age of the schedule
-- Fallback: `localStorage` or `data/schedule.js`, whichever is newer
-- Saved talks missing from the loaded schedule stay saved. If storage is full, the schedule copy is dropped before the plan
+- Events without an official room are missing there. They come from `https://api.events.ccc.de/congress/2026/ical/events/` (matched by GUID, about 1.8 MB, at most every 5 min) and appear in the calendar column “Ohne festen Raum”. The API docs list authentication for this endpoint, but it currently answers without; if it fails, the last loaded state stays.
+- Both files are fetched independently: on start, every 10 min and when the app comes back to the foreground after more than 2 min. If one fails: retry after 30 s, then with growing delays up to 10 min, and a notice shows the age of the schedule
+- Fallback: IndexedDB or `data/schedule.js`, whichever is newer. The schedule is too big for `localStorage` (Safari allows 5 MB, about 2.6 million characters)
+- Saved talks missing from the loaded schedule stay saved, and “My schedule” shows their title, time and place
 
 Refresh the fallback:
 
@@ -165,8 +165,9 @@ group key (invite link)                     personal key
 | Several groups | your plan is published into every group you are in, each time signed with that group's own personal key, so groups cannot link you; nothing read from one group is sent to another |
 | Write access | relays replace only events of the same author → nobody can overwrite another person's plan, no conflicts between people |
 | Deleting a member | nobody can delete another author's event, so your own event carries `rm: { <pubkey>: <created_at> }`; every client (version 63+) hides that plan until its author publishes a newer one |
-| Saving | automatic, 2.5 s debounce; errors retry on the next sync |
+| Saving | automatic, 2.5 s debounce, at once when the app goes to the background; errors retry on the next sync |
 | Sync | on start, every 60 s while visible, `visibilitychange`, `online` |
+| Own devices without a group | “Connect devices” creates a private group with only you in it (`solo: true`), hidden in the UI. The device link carries it as `gs=…:s` (version 78+) |
 | Relays | `RELAYS` in [`group.js`](group.js) |
 | Keys | only in the URL fragment, removed from the URL once stored in `localStorage` |
 | Target size | 3–5 people |
@@ -216,7 +217,7 @@ Triggers: `visibilitychange` (at most every 2 min), `online`, 8 s after start, e
 
 ### Release
 
-1. In `index.html`, set `window.APP_VERSION` **and** all five `?v=` (`data/schedule.js`, `data/venue.js`, `data/categories.js`, `app.js`, `group.js`) to the same new number (currently `76`).
+1. In `index.html`, set `window.APP_VERSION` **and** all five `?v=` (`data/schedule.js`, `data/venue.js`, `data/categories.js`, `app.js`, `group.js`) to the same new number (currently `78`).
 2. GitHub Pages: push. Own web server: run `./build.sh` and upload the contents of `build/` (only the files the site needs; the script stops if the version numbers do not match).
 
 New file names → no stale browser or CDN cache; `sw.js?v=N` registers again.
@@ -231,9 +232,10 @@ Cloudflare: script tags carry `data-cfasync="false"` (Rocket Loader).
 | Selection | URL (`p=`), `localStorage` |
 | Settings, filters, language | `localStorage` |
 | Groups (keys, names, states) | `localStorage` (`fahrplan40c3:groups`; the old `fahrplan40c3:group` is moved over on first start) |
-| Schedule | `localStorage`, service worker cache |
+| Schedule, events without a room | IndexedDB `kongress-kompass` (moved over from `localStorage` on first start of version 78), service worker cache |
+| Second copy of plan and groups | IndexedDB; restored if `localStorage` was cleared |
 
-**Reset device:** deletes all `fahrplan40c3*` keys in `localStorage`/`sessionStorage` and (when online) the `fahrplan-*` service worker caches. Confirmed by typing `reset`. Nothing is sent; other devices and relay events stay.
+**Reset device:** deletes all `fahrplan40c3*` keys in `localStorage`/`sessionStorage`, the copies in IndexedDB and (when online) the `fahrplan-*` service worker caches. Confirmed by typing `reset`. Nothing is sent; other devices and relay events stay.
 
 No tracking, no cookies, no analytics.
 

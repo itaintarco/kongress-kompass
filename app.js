@@ -1,6 +1,6 @@
 /* Mein Fahrplan · 40C3
  * Statische Seite ohne Build-Schritt. Daten kommen live von der Fahrplan-API
- * (CORS offen) oder aus data/schedule.js. Deine Auswahl liegt im localStorage.
+ * (CORS offen), aus der Browser-Datenbank oder aus data/schedule.js. Deine Auswahl liegt im localStorage.
  */
 (() => {
   'use strict';
@@ -11,7 +11,8 @@
   const ICAL_URL = 'https://api.events.ccc.de/congress/2026/ical/events/';
   const EXTRA_KEY = 'fahrplan40c3:extra';
   const LOAD_MS = 40 * 1000;        // so lange darf der CCC-Server brauchen
-  const EXTRA_MS = 30 * 60 * 1000;   // iCal höchstens so oft laden (ca. 1 MB)
+  const EXTRA_MS = 5 * 60 * 1000;    // iCal höchstens so oft laden (ca. 1,8 MB)
+  const REOPEN_MS = 2 * 60 * 1000;   // beim Zurückholen neu laden, wenn der letzte Versuch länger her ist
   const LOOSE = '*';                 // Kalenderspalte „Ohne festen Raum“
   const OFFICIAL_URL = 'https://fahrplan.events.ccc.de/congress/2026/fahrplan/';
   const REPO_URL = 'https://github.com/itaintarco/kongress-kompass';
@@ -122,25 +123,98 @@
   let store = loadStore();
   // Standard ist immer „wie das System“, solange niemand selbst gewählt hat
   if (!store.settings.themeChosen) store.settings.theme = 'system';
-  // Der eigene Plan geht vor: Ist der Speicher voll (Safari: rund 2,5 Mio. Zeichen),
-  // weichen die Fahrplan-Kopien. Die lassen sich neu laden, der Plan nicht.
+  // Große Daten (Fahrplan, Events ohne Raum) liegen in der Browser-Datenbank (IndexedDB).
+  // Für localStorage sind sie zu groß: Safari erlaubt dort rund 2,6 Mio. Zeichen.
+  // Plan und Gruppen bleiben in localStorage und bekommen in der Datenbank eine Kopie.
+  const DB = (() => {
+    let opening = null;
+    const open = () => opening || (opening = new Promise((resolve, reject) => {
+      const q = indexedDB.open('kongress-kompass', 1);
+      q.onupgradeneeded = () => q.result.createObjectStore('kv');
+      q.onsuccess = () => { q.result.onclose = () => { opening = null; }; q.result.onversionchange = () => { q.result.close(); opening = null; }; resolve(q.result); };
+      q.onerror = () => reject(q.error);
+    }).catch((e) => { opening = null; throw e; }));
+    const once = async (mode, fn) => {
+      const db = await open();
+      return new Promise((resolve, reject) => {
+        const tx = db.transaction('kv', mode), q = fn(tx.objectStore('kv'));
+        tx.oncomplete = () => resolve(q.result);
+        tx.onabort = tx.onerror = () => reject(tx.error || new Error('IndexedDB'));
+      });
+    };
+    // iOS trennt die Verbindung im Hintergrund manchmal: dann einmal neu öffnen
+    const run = async (mode, fn) => {
+      try { return await once(mode, fn); } catch (e) { if (e && e.name === 'QuotaExceededError') throw e; opening = null; return once(mode, fn); }
+    };
+    return {
+      ok: null,   // null: noch nichts gespeichert, sonst ob das letzte Speichern geklappt hat
+      get: (k) => run('readonly', (st) => st.get(k)),
+      async set(k, v) { try { await run('readwrite', (st) => st.put(v, k)); DB.ok = true; } catch (e) { DB.ok = false; } return DB.ok; },
+      del: (k) => run('readwrite', (st) => st.delete(k)),
+    };
+  })();
+  const within = (promise, ms) => Promise.race([Promise.resolve(promise).catch(() => null), new Promise((r) => setTimeout(() => r(null), ms))]);
+  // Der eigene Plan geht vor: Ist der Speicher voll, weichen alte Fahrplan-Kopien
+  // (bis Version 77 lagen sie hier). Die lassen sich neu laden, der Plan nicht.
   let saveWarned = false;
-  function writeStore() {
-    const put = () => localStorage.setItem(STORE_KEY, JSON.stringify({ settings: store.settings, meta: store.meta, lastP: store.lastP }));
-    try { put(); saveWarned = false; return; } catch (e) { /* voll oder gesperrt */ }
+  function lsPut(key, val) {
+    try { localStorage.setItem(key, val); saveWarned = false; return true; } catch (e) { /* voll oder gesperrt */ }
     try {
       localStorage.removeItem(CACHE_KEY);
       localStorage.removeItem(EXTRA_KEY);
-      put(); saveWarned = false;
+      localStorage.setItem(key, val); saveWarned = false;
+      return true;
     } catch (e) {
-      if (saveWarned) return;
-      saveWarned = true;
-      toast(L('Dein Browser speichert den Plan nicht. Sichere ihn über „Link teilen“ oder als Lesezeichen.', 'Your browser does not save the plan. Keep it with “Share link” or as a bookmark.'), 'error');
+      if (!saveWarned) {
+        saveWarned = true;
+        toast(L('Dein Browser speichert den Plan nicht. Sichere ihn über „Link teilen“ oder als Lesezeichen.', 'Your browser does not save the plan. Keep it with “Share link” or as a bookmark.'), 'error');
+      }
+      return false;
     }
+  }
+  const storeJson = () => JSON.stringify({ settings: store.settings, meta: store.meta, lastP: store.lastP });
+  function writeStore() {
+    lsPut(STORE_KEY, storeJson());
+    backupSoon();
+  }
+  // Zweite Kopie von Plan und Gruppen, falls der Browser localStorage leert
+  const BACKUP_KEY = KEY_PREFIX + 'backup';
+  let backupTimer = 0;
+  function backupSoon() {
+    clearTimeout(backupTimer);
+    backupTimer = setTimeout(backupNow, 600);
+  }
+  function backupNow() {
+    clearTimeout(backupTimer);
+    if (resetting) return;
+    DB.set(BACKUP_KEY, { store: storeJson(), groups: JSON.stringify(gs), at: Date.now() });
+  }
+  async function restoreBackup() {
+    const b = await within(DB.get(BACKUP_KEY), 1500);
+    if (!b) return false;
+    let done = false;
+    try {
+      if (b.store && localStorage.getItem(STORE_KEY) === null) { localStorage.setItem(STORE_KEY, b.store); done = true; }
+      if (b.groups && localStorage.getItem(GROUPS_KEY) === null && localStorage.getItem(OLD_GROUP_KEY) === null) { localStorage.setItem(GROUPS_KEY, b.groups); done = done || JSON.parse(b.groups).list.length > 0; }
+    } catch (e) { return false; }
+    return done;
+  }
+  // Titel, Zeit und Ort jedes gemerkten Talks. Fehlt er später im geladenen Fahrplan,
+  // zeigt „Mein Fahrplan“ trotzdem, was gemerkt war.
+  function keepKnown() {
+    if (!data) return;
+    const was = store.meta.known || {}, next = {};
+    for (const c of Object.keys(store.sel)) {
+      const e = data.byCode[c], h = e ? shortOf(e.guid) : looseHex(c);
+      if (e) next[h] = { t: e.title, s: e.start, e: e.end, r: e.open ? '' : e.room };
+      else if (h && was[h]) next[h] = was[h];
+    }
+    store.meta.known = next;
   }
   function save() {
     if (resetting) return;
     store.lastP = encodeSel(store.sel);
+    keepKnown();
     writeStore();
     syncUrl();
     scheduleAutoSave();
@@ -412,13 +486,38 @@
 
   // ---------------------------------------------------------------- Daten
   let data = null;
-  let extra = loadExtra();   // Events, die nur im iCal-Export stehen
-  // Eigener Stand oder mitgelieferte Kopie: was neuer ist
-  function loadExtra() {
-    let own = null;
-    try { own = JSON.parse(localStorage.getItem(EXTRA_KEY)); } catch (e) { own = null; }
-    const copy = window.FAHRPLAN_FALLBACK_EXTRA || { at: 0, events: [] };
-    return Array.isArray(own) && (store.meta.extraAt || 0) >= copy.at ? own : copy.events;
+  let raw = null;            // zuletzt übernommener Fahrplan, wie er vom Server kam
+  // Events, die nur im iCal-Export stehen, und wann sie geladen wurden
+  let { events: extra, at: extraAt } = window.FAHRPLAN_FALLBACK_EXTRA || { at: 0, events: [] };
+  // Fahrplan dauerhaft ablegen. Ohne Datenbank bleibt localStorage, soweit Platz ist:
+  // zuerst die kleinen Extra-Events, der Rest liegt der App als Kopie bei.
+  async function keepSchedule() {
+    if (resetting || !raw) return;
+    if (await DB.set('schedule', slim(raw))) { try { localStorage.removeItem(CACHE_KEY); } catch (e) { /* egal */ } return; }
+    try { localStorage.setItem(CACHE_KEY, slim(raw)); } catch (e) { try { localStorage.removeItem(CACHE_KEY); } catch (e2) { /* gesperrt */ } }
+  }
+  async function keepExtra() {
+    if (resetting) return;
+    if (await DB.set('extra', { at: extraAt, events: extra })) { try { localStorage.removeItem(EXTRA_KEY); } catch (e) { /* egal */ } return; }
+    store.meta.extraAt = extraAt;
+    const put = () => localStorage.setItem(EXTRA_KEY, JSON.stringify(extra));
+    try { put(); } catch (e) { try { localStorage.removeItem(CACHE_KEY); put(); } catch (e2) { try { localStorage.removeItem(EXTRA_KEY); } catch (e3) { /* gesperrt */ } } }
+  }
+  // Gespeicherten Fahrplan holen: Datenbank, sonst alter Stand aus localStorage, sonst
+  // die mitgelieferte Kopie. Die neueste Fassung gewinnt.
+  async function readSaved() {
+    const parse = (x) => { try { const o = typeof x === 'string' ? JSON.parse(x) : x; return o && o.schedule && o.schedule.conference ? o : null; } catch (e) { return null; } };
+    const ls = (k) => { try { return localStorage.getItem(k); } catch (e) { return null; } };
+    const reading = Promise.all([DB.get('schedule'), DB.get('extra')]);
+    const [dbRaw, dbExtra] = (await within(reading, 2500)) || [];
+    const oldRaw = parse(ls(CACHE_KEY));
+    let oldExtra = null;
+    try { oldExtra = JSON.parse(ls(EXTRA_KEY)); } catch (e) { oldExtra = null; }
+    for (const x of [window.FAHRPLAN_FALLBACK, oldRaw, parse(dbRaw)]) if (x && (!raw || stampOf(x) >= stampOf(raw))) raw = x;
+    for (const x of [Array.isArray(oldExtra) && { at: store.meta.extraAt || 0, events: oldExtra }, dbExtra]) if (x && Array.isArray(x.events) && x.at >= extraAt) { extra = x.events; extraAt = x.at; }
+    // Umzug aus localStorage (bis Version 77)
+    if (oldRaw) keepSchedule();
+    if (Array.isArray(oldExtra)) keepExtra();
   }
   // Wann der CCC-Server diese Fassung erzeugt hat (steht am Ende der Versionsangabe)
   const stampOf = (raw) => {
@@ -451,22 +550,24 @@
     }
     return out;
   }
-  // Lädt die Events nach, die in schedule.json fehlen. true = es hat sich etwas geändert.
-  // Klappt das nicht, bleibt der letzte Stand.
-  async function refreshExtra(raw) {
+  // Fahrplan vom CCC-Server. null = nicht geladen
+  async function fetchSchedule() {
+    try {
+      const res = await fetch(API_URL, { cache: 'no-cache', signal: AbortSignal.timeout(LOAD_MS) });
+      if (!res.ok) return null;
+      const json = await res.json();
+      // Der Service Worker liefert ohne Antwort vom Server seine Kopie. Die zählt nicht als neu geladen.
+      return json.schedule && json.schedule.conference ? { json, live: !res.headers.get('X-Fahrplan-Cache') } : null;
+    } catch (e) { return null; }
+  }
+  // Alle Events aus dem iCal-Export, auch die ohne festen Raum. null = nicht geladen
+  async function fetchExtra() {
     try {
       const res = await fetch(ICAL_URL, { cache: 'no-cache', signal: AbortSignal.timeout(LOAD_MS) });
-      if (!res.ok) return false;
+      if (!res.ok) return null;
       const all = parseIcal(await res.text());
-      if (!all.length) return false;
-      const known = new Set((raw.schedule.conference.days || []).flatMap((d) => Object.values(d.rooms || {}).flat().map((e) => e.guid)));
-      const next = all.filter((e) => !known.has(e.guid));
-      store.meta.extraAt = Date.now();
-      const changed = JSON.stringify(next) !== JSON.stringify(extra);
-      extra = next;
-      if (!resetting) try { localStorage.setItem(EXTRA_KEY, JSON.stringify(extra)); } catch (e) { localStorage.removeItem(EXTRA_KEY); /* Speicher voll: lieber keine als eine alte Kopie */ }
-      return changed;
-    } catch (e) { return false; }
+      return all.length ? all : null;
+    } catch (e) { return null; }
   }
 
   function normalize(raw) {
@@ -586,16 +687,17 @@
       const e = (was && data.byGuid[was.guid]) || data.byOldCode[c] || (id && data.byId[id[1]]) || (looseHex(c) && data.byShort[looseHex(c)]);
       const key = e ? e.code : was ? 'u' + shortOf(was.guid) : c;
       if (key === c) continue;
-      if (!e && sel === store.sel) (store.meta.titles = store.meta.titles || {})[key] = was.title;
+      if (!e && sel === store.sel) (store.meta.known = store.meta.known || {})[shortOf(was.guid)] = { t: was.title, s: was.start, e: was.end, r: was.open ? '' : was.room };
       if (!sel[key]) sel[key] = sel[c];
       delete sel[c];
       changed = true;
     }
     return changed;
   }
-  function setData(raw) {
+  function setData(next) {
     const old = data;
-    data = normalize(raw);
+    data = normalize(next);
+    raw = next;
     const moved = remapSel(store.sel, old);
     Object.values(members).forEach((m) => remapSel(m.sel, old));
     if (!data.days.some((d) => d.index === route.day)) route.day = defaultDay();
@@ -607,7 +709,7 @@
   // Laden: Antwortet der CCC-Server nicht, bleibt der letzte Stand sichtbar, mit
   // Hinweis (staleNote), und die App versucht es von selbst wieder: nach 30 s,
   // dann mit wachsendem Abstand bis 10 min, damit sie den Server nicht belastet.
-  let loading = false, loadFailed = false, retries = 0, retryTimer = 0;
+  let loading = false, loadFailed = false, extraFailed = false, retries = 0, retryTimer = 0, lastTry = 0;
   function retryLater() {
     clearTimeout(retryTimer);
     const wait = Math.min(30 * 1000 * 2 ** retries++, 10 * 60 * 1000) * (0.8 + Math.random() * 0.4);
@@ -617,39 +719,45 @@
     if (loading) return;
     if (!navigator.onLine && !manual) return;
     loading = true;
+    lastTry = Date.now();
     clearTimeout(retryTimer); retryTimer = 0;
     if (manual) renderStale();
+    const hadData = !!data;
     let live = false, changed = false;
+    // Beide Dateien unabhängig voneinander: Fällt eine aus, kommt die andere trotzdem an
+    const wantExtra = manual || extraFailed || Date.now() - extraAt > EXTRA_MS;
+    const [feed, all] = await Promise.all([fetchSchedule(), wantExtra ? fetchExtra() : null]);
+    if (resetting) return;
     try {
-      const res = await fetch(API_URL, { cache: 'no-cache', signal: AbortSignal.timeout(LOAD_MS) });
-      if (!res.ok) throw new Error('HTTP ' + res.status);
-      const json = await res.json();
-      if (!json.schedule || !json.schedule.conference) throw new Error('Unbekanntes Format');
-      // Der Service Worker liefert ohne Antwort vom Server seine Kopie. Die zählt
-      // nicht als neu geladen und ersetzt nie eine neuere Fassung.
-      live = !res.headers.get('X-Fahrplan-Cache');
-      if (data && (stampOf(json) < data.stamp || (!live && stampOf(json) === data.stamp))) throw new Error('Kopie');
-      const newVersion = !data || data.version !== json.schedule.version;
-      const hadData = !!data;
-      if (newVersion && !resetting) try { localStorage.setItem(CACHE_KEY, slim(json)); } catch (e) { /* Speicher voll – egal */ }
-      if (live) store.meta.fetchedAt = Date.now();
-      if (newVersion) { setData(json); changed = hadData; }
-      if (live) {
-        const due = manual || newVersion || Date.now() - (store.meta.extraAt || 0) > EXTRA_MS;
-        if (due && await refreshExtra(json)) { setData(json); changed = hadData; }
+      let next = raw, fresh = false;
+      // Eine Kopie oder eine ältere Fassung ersetzt nie eine neuere
+      if (feed && (!data || stampOf(feed.json) >= data.stamp)) {
+        live = feed.live;
+        if (!data || data.version !== feed.json.schedule.version) { next = feed.json; fresh = true; }
       }
+      let newExtra = false;
+      if (all) {
+        const known = new Set(((next && next.schedule.conference.days) || []).flatMap((d) => Object.values(d.rooms || {}).flat().map((e) => e.guid)));
+        const loose = all.filter((e) => !known.has(e.guid));
+        newExtra = JSON.stringify(loose) !== JSON.stringify(extra);
+        extra = loose; extraAt = Date.now();
+      }
+      if (next && (fresh || newExtra)) { setData(next); changed = hadData; }
+      if (fresh) keepSchedule();
+      if (all) keepExtra();
+      if (live) store.meta.fetchedAt = Date.now();
       save();
-    } catch (err) {
-      live = false;
-      if (!data) $('#view').innerHTML = `<div class="p-8 text-center">${L('Der Fahrplan konnte nicht geladen werden.', 'The schedule could not be loaded.')}</div>`;
-    }
+    } catch (err) { live = false; }
+    if (!data) $('#view').innerHTML = `<div class="p-8 text-center">${L('Der Fahrplan konnte nicht geladen werden.', 'The schedule could not be loaded.')}</div>`;
     loading = false;
     loadFailed = !live;
-    if (live) retries = 0; else retryLater();
+    if (wantExtra) extraFailed = !all;
+    if (live && !extraFailed) retries = 0; else retryLater();
     renderSidebar();
     renderStale();
     if (route.view === 'mein' && missing().length) render();
     if (changed) toast(L('Fahrplan aktualisiert', 'Schedule updated'));
+    else if (manual && live && extraFailed) toast(L('Events ohne festen Raum konnten nicht geladen werden', 'Events without a fixed room could not be loaded'), 'warn');
     else if (manual && live) toast(L('Fahrplan ist aktuell', 'Schedule is up to date'));
     else if (manual) toast(navigator.onLine ? L('Der CCC-Server antwortet gerade nicht', 'The CCC server is not responding right now') : L('Kein Netz – du siehst den zuletzt geladenen Fahrplan', 'No connection – showing the last loaded schedule'), 'warn');
   }
@@ -658,10 +766,10 @@
   function renderStale() {
     const host = $('#stale');
     if (!host) return;
-    host.innerHTML = !data || !loadFailed || DEMO || !['live', 'kalender', 'liste', 'mein'].includes(route.view) ? '' : `
+    host.innerHTML = !data || !(loadFailed || extraFailed) || DEMO || !['live', 'kalender', 'liste', 'mein'].includes(route.view) ? '' : `
       <div role="status" class="mx-3 mt-3 flex items-center gap-2 rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-sm sm:mx-5 dark:border-amber-500/40 dark:bg-amber-500/10">
         ${icon('alert', 'size-4 text-amber-600')}
-        <span class="min-w-0 flex-1">${L(`Fahrplan vom ${fStamp.format(data.stamp)}. ${navigator.onLine ? 'Der CCC-Server antwortet nicht' : 'Du bist offline'}, Neues kann fehlen.`, `Schedule from ${fStamp.format(data.stamp)}. ${navigator.onLine ? 'The CCC server is not responding' : 'You are offline'}, new entries may be missing.`)}</span>
+        <span class="min-w-0 flex-1">${loadFailed ? L(`Fahrplan vom ${fStamp.format(data.stamp)}. ${navigator.onLine ? 'Der CCC-Server antwortet nicht' : 'Du bist offline'}, Neues kann fehlen.`, `Schedule from ${fStamp.format(data.stamp)}. ${navigator.onLine ? 'The CCC server is not responding' : 'You are offline'}, new entries may be missing.`) : L(`Events ohne festen Raum: Stand ${extraAt ? fStamp.format(extraAt) : 'unbekannt'}. Der CCC-Server hat sie nicht geliefert, Neues kann fehlen.`, `Events without a fixed room: as of ${extraAt ? fStamp.format(extraAt) : 'unknown'}. The CCC server did not deliver them, new ones may be missing.`)}</span>
         <button type="button" data-action="refresh" ${loading ? 'disabled' : ''} class="${btnSoft} shrink-0 py-1">${loading ? L('Lädt …', 'Loading …') : L('Erneut laden', 'Try again')}</button>
       </div>`;
   }
@@ -838,7 +946,7 @@
     if (r.e) parts.push('e=' + encodeURIComponent(r.e));
     const p = encodeSel(store.sel);
     if (p) parts.push('p=' + p);
-    if (groupInUrl && hasGroup()) parts.push('g=' + gs.list[0].skHex);
+    if (groupInUrl && hasGroup()) parts.push('g=' + rg()[0].skHex);
     return '#/' + r.view + (parts.length ? '?' + parts.join('&') : '');
   }
   const shareUrl = (view = 'mein') => location.origin + location.pathname + hashFor({ view, day: route.day, e: null });
@@ -854,6 +962,17 @@
   function closeDetail() {
     if (modalPushed) { modalPushed = false; history.back(); }
     else location.hash = hashFor(Object.assign({}, route, { e: null }));
+  }
+  // Plan aus einem Link: Der eigene wird nie ohne Rückfrage ersetzt
+  async function takeLink(other) {
+    if (selKey(other) === selKey(store.sel)) return;
+    const n = Object.keys(other).length;
+    const choice = Object.keys(store.sel).length && n
+      ? await askChoice(L('Anderen Fahrplan öffnen?', 'Open another schedule?'), L(`Der Link enthält ${n} Talks. Deine aktuelle Auswahl ersetzen oder beide zusammenführen?`, `The link contains ${n} talks. Replace your current selection or merge both?`),
+        [{ id: 'replace', label: L('Ersetzen', 'Replace'), primary: true }, { id: 'merge', label: L('Zusammenführen', 'Merge') }, { id: null, label: L('Behalten', 'Keep mine') }])
+      : n ? 'replace' : null;
+    if (choice === 'replace') store.sel = other;
+    else if (choice === 'merge') store.sel = mergeSel(store.sel, other);
   }
   // Einträge, die wir selbst angelegt haben, tragen history.state.app. Bei
   // Zurück/Vorwärts haben sie eine ältere Auswahl → die aktuelle bleibt.
@@ -871,15 +990,7 @@
     if (!ownEntry && data && !dev) {
       try { other = await selFromQuery(q); } catch (e) { other = null; toast(L('Der Link ist beschädigt', 'The link is damaged'), 'error'); }
     }
-    if (other && selKey(other) !== selKey(store.sel)) {
-      const n = Object.keys(other).length;
-      const choice = Object.keys(store.sel).length && n
-        ? await askChoice(L('Anderen Fahrplan öffnen?', 'Open another schedule?'), L(`Der Link enthält ${n} Talks. Deine aktuelle Auswahl ersetzen oder beide zusammenführen?`, `The link contains ${n} talks. Replace your current selection or merge both?`),
-          [{ id: 'replace', label: L('Ersetzen', 'Replace'), primary: true }, { id: 'merge', label: L('Zusammenführen', 'Merge') }, { id: null, label: L('Behalten', 'Keep mine') }])
-        : 'replace';
-      if (choice === 'replace') store.sel = other;
-      else if (choice === 'merge') store.sel = mergeSel(store.sel, other);
-    }
+    if (other) await takeLink(other);
     parseHash();
     if (!route.e) modalPushed = false;
     withDur(); save();
@@ -1022,6 +1133,7 @@
         <div class="mt-1 space-y-0.5">
           <button type="button" data-action="share" class="${sideItem}">${icon('share', 'size-[18px]')}${L('Link teilen', 'Share link')}</button>
           <button type="button" data-action="paste-link" class="${sideItem}">${icon('download', 'size-[18px]')}${L('Link einfügen', 'Paste link')}</button>
+          ${hasGroup() ? '' : `<button type="button" data-action="group-device" class="${sideItem}">${icon('phone', 'size-[18px]')}<span class="flex-1">${L('Geräte verbinden', 'Connect devices')}</span>${solo() ? `<span data-save-badge class="truncate text-[11px]">${saveBadge()}</span>` : ''}</button>`}
           <details data-side-adv class="group/adv" ${sideAdvOpen ? 'open' : ''}>
             <summary class="${sideItem} cursor-pointer list-none [&::-webkit-details-marker]:hidden">${icon('gear', 'size-[18px]')}<span class="flex-1">${L('Erweitert', 'Advanced')}</span><span class="text-slate-400 transition-transform group-open/adv:rotate-180">${icon('chevron', 'size-4')}</span></summary>
             <div class="ml-[1.4rem] mt-0.5 space-y-0.5 border-l border-slate-200 pl-2 dark:border-ink-800">
@@ -1030,6 +1142,8 @@
               <button type="button" data-action="ics" class="${sideItem}">${icon('calendar', 'size-[18px]')}${L('In Kalender (.ics)', 'To calendar (.ics)')}</button>
               ${data && Object.keys(store.sel).length ? `<button type="button" data-action="clear" class="${sideItem} !text-red-600 dark:!text-red-400">${icon('trash', 'size-[18px]')}${L('Alle Talks entfernen', 'Remove all talks')}</button>` : ''}
               <button type="button" data-action="reset-device" class="${sideItem} !text-red-600 dark:!text-red-400">${icon('refresh', 'size-[18px]')}${L('Gerät zurücksetzen', 'Reset device')}</button>
+              ${solo() ? `<button type="button" data-action="device-stop" class="${sideItem}">${icon('x', 'size-[18px]')}${L('Geräte trennen', 'Disconnect devices')}</button>` : ''}
+              ${appStatus()}
             </div>
           </details>
         </div>
@@ -1058,6 +1172,21 @@
     if (keepScroll) $('#sidebar [data-side-scroll]').scrollTop = keepScroll;
   }
 
+  // Kurzer Zustand für „Erweitert“: hilft zu sehen, ob ein Gerät auf dem neuesten Stand ist
+  function appStatus() {
+    const loose = data ? data.events.filter((e) => e.loose).length : 0;
+    const last = Math.max(0, ...gs.list.map((g) => (g.lastLoad && g.lastLoad.at) || 0));
+    const failed = gs.list.some((g) => g.loadError || g.saveError);
+    const rows = [
+      [L('Version', 'Version'), esc(window.APP_VERSION || '?')],
+      [L('Fahrplan', 'Schedule'), data ? fStamp.format(data.stamp) : '–'],
+      [L('Events', 'Events'), data ? L(`${data.events.length}, davon ${loose} ohne Raum`, `${data.events.length}, ${loose} without a room`) : '–'],
+      [L('Ohne Raum', 'Without room'), extraAt ? fStamp.format(extraAt) : '–'],
+      [L('Speicher', 'Storage'), saveWarned ? L('Fehler', 'Error') : DB.ok === false ? L('eingeschränkt', 'limited') : 'OK'],
+      [L('Abgleich', 'Sync'), !hasSync() ? L('nicht verbunden', 'not connected') : failed ? L('Fehler', 'Error') : last ? fStamp.format(last) : L('noch nie', 'never')],
+    ];
+    return `<dl data-app-status class="grid grid-cols-[auto_1fr] gap-x-3 gap-y-0.5 px-3 py-2 text-[11px] text-slate-500 dark:text-slate-400">${rows.map(([k, v]) => `<dt>${k}</dt><dd class="text-right tabular-nums">${v}</dd>`).join('')}</dl>`;
+  }
   function renderTopbar() {
     const titles = { live: L('Live-Fahrplan', 'Live Schedule'), kalender: L('Kalender', 'Calendar'), liste: L('Programm', 'Programme'), mein: L('Mein Fahrplan', 'My schedule'), gruppe: L('Gesamtplan', 'Group plan'), vortragende: L('Vortragende', 'Speakers'), karte: L('Karte', 'Map'), statistik: L('Statistik', 'Statistics'), anleitung: L('Anleitung', 'Guide') };
     $('#topbar').innerHTML = `
@@ -1230,7 +1359,7 @@
         <span class="grid size-6 shrink-0 place-items-center rounded-full text-[10px] font-semibold text-white" style="background:${color}">${esc(initials(name))}</span><span class="truncate">${esc(pk ? title : L('Ich', 'Me'))}</span></button>`;
     };
     const chips = people.length ? `<div class="no-print flex flex-wrap gap-1" role="group" aria-label="${L('Wessen Plan?', 'Whose schedule?')}">
-      ${chip('', myName() || L('Ich', 'Me'), L('Mein Plan', 'My plan'))}${people.map(([pk, m]) => chip(pk, m.name, gs.list.length > 1 && gById(m.gid) ? `${m.name} · ${gLabel(gById(m.gid))}` : m.name)).join('')}</div>` : '';
+      ${chip('', myName() || L('Ich', 'Me'), L('Mein Plan', 'My plan'))}${people.map(([pk, m]) => chip(pk, m.name, rg().length > 1 && gById(m.gid) ? `${m.name} · ${gLabel(gById(m.gid))}` : m.name)).join('')}</div>` : '';
 
     let free = '';
     if (current.every((u) => isLong(w(u.items[0]))) && next && today) {
@@ -1509,7 +1638,7 @@
         `<span class="sm:hidden">${esc(d.weekday)} ${d.index}</span><span class="hidden sm:inline">${L('Tag', 'Day')} ${d.index} · ${esc(d.short)}</span>`)))
       .join('');
     $('#view').innerHTML = `
-      <div class="sticky top-0 z-30 border-b border-slate-200 bg-white/95 px-3 py-3 backdrop-blur sm:px-5 dark:border-ink-800 dark:bg-ink-950/95">
+      <div id="list-head" class="sticky top-0 z-30 border-b border-slate-200 bg-white/95 px-3 py-3 backdrop-blur sm:px-5 dark:border-ink-800 dark:bg-ink-950/95">
         <h1 class="mb-3 hidden text-2xl font-bold lg:block">${L('Programm-Liste', 'Programme list')}</h1>
         <div class="flex gap-2">
           <div class="relative min-w-0 flex-1">
@@ -1534,6 +1663,7 @@
         ${anyFilter ? `<button type="button" data-action="list-reset" class="mt-2 text-xs font-medium text-orange-600 underline underline-offset-2 dark:text-orange-400">${L('Alle Filter zurücksetzen', 'Reset all filters')}</button>` : ''}
       </div>
       <div id="list-results" class="pb-24 lg:pb-8"></div>`;
+    headWatch.disconnect(); headWatch.observe($('#list-head'));
     renderListResults();
   }
   function renderListResults() {
@@ -1560,7 +1690,7 @@
       <div class="px-3 pt-3 text-sm text-slate-500 sm:px-5 dark:text-slate-400">${L(`${res.length} von ${data.events.length} Veranstaltungen`, `${res.length} of ${data.events.length} events`)}</div>
       ${groups.map(({ d, list }) => `
         <section>
-          <h2 class="sticky top-0 z-10 mt-2 bg-slate-50 px-3 py-1.5 text-sm font-semibold sm:px-5 dark:bg-ink-900">${esc(d.label)} <span class="font-normal text-slate-500">· ${L('Tag', 'Day')} ${d.index}</span></h2>
+          <h2 class="sticky top-(--list-head,0px) z-10 mt-2 bg-slate-50 px-3 py-1.5 text-sm font-semibold sm:px-5 dark:bg-ink-900">${esc(d.label)} <span class="font-normal text-slate-500">· ${L('Tag', 'Day')} ${d.index}</span></h2>
           <div class="divide-y divide-slate-100 dark:divide-ink-850">
             ${list.map((e) => listRow(e, states)).join('')}
           </div>
@@ -1598,7 +1728,7 @@
   // ---------------------------------------------------------------- Mein Fahrplan
   // Home-Bildschirm-App, noch leer: zeigen, wie der Plan aus Safari herüberkommt
   function appWelcome() {
-    if (!STANDALONE || Object.keys(store.sel).length || hasGroup()) return '';
+    if (!STANDALONE || Object.keys(store.sel).length || hasSync()) return '';
     return `
       <div class="mt-4 rounded-xl border border-orange-200 bg-orange-50 p-4 text-sm dark:border-orange-500/30 dark:bg-orange-500/10">
         <div class="flex items-start gap-3">
@@ -1608,10 +1738,10 @@
             <p class="mt-1 text-slate-700 dark:text-slate-300">${L('Die App hat einen eigenen Speicher, getrennt von Safari. So holst du deinen Plan herüber:', 'The app has its own storage, separate from Safari. To bring your plan over:')}</p>
             <ol class="mt-1 list-decimal space-y-0.5 pl-5 text-slate-700 dark:text-slate-300">${L(`
               <li>In Safari die Seite öffnen und <b>Link teilen</b> antippen.</li>
-              <li><b>„Für mich – aufs Handy“</b> (mit Gruppe) oder <b>„Fahrplan zeigen“</b> wählen und den Link kopieren.</li>
+              <li><b>„Für mich – aufs Handy“</b> wählen und den Link kopieren.</li>
               <li>Hierher zurück und <b>Link einfügen</b> antippen.</li>`, `
               <li>Open the page in Safari and tap <b>Share link</b>.</li>
-              <li>Choose <b>“For me – to my phone”</b> (with a group) or <b>“Show schedule”</b> and copy the link.</li>
+              <li>Choose <b>“For me – to my phone”</b> and copy the link.</li>
               <li>Come back here and tap <b>Paste link</b>.</li>`)}
             </ol>
             <button type="button" data-action="paste-link" class="${btnPrimary} mt-3 py-1.5">${icon('download', 'size-4')}${L('Link einfügen', 'Paste link')}</button>
@@ -1628,7 +1758,8 @@
       `<p>Löscht <b>auf diesem Gerät</b>:</p>
        <ul class="mt-1 list-disc space-y-0.5 pl-5">
          <li>deine Auswahl${n ? ` (${n} Talk${n === 1 ? '' : 's'})` : ''} mit Zeiten und Notizen</li>
-         ${hasGroup() ? `<li>${gs.list.length === 1 ? 'die Gruppe' : `alle ${gs.list.length} Gruppen`}, deinen Namen „${esc(myName())}“ und deine Schlüssel</li>` : ''}
+         ${hasGroup() ? `<li>${rg().length === 1 ? 'die Gruppe' : `alle ${rg().length} Gruppen`}, deinen Namen „${esc(myName())}“ und deine Schlüssel</li>` : ''}
+         ${solo() ? '<li>die Verbindung zu deinen anderen Geräten</li>' : ''}
          <li>Einstellungen und den gespeicherten Fahrplan</li>
        </ul>
        <p class="mt-2"><b>Nicht betroffen:</b> deine anderen Geräte${hasGroup() ? ' und die Gruppen – dein zuletzt geteilter Plan bleibt dort sichtbar' : ''}. ${hasGroup() ? 'Ohne Geräte-Link kannst du hier nicht mehr als dieselbe Person beitreten.' : ''}</p>
@@ -1636,7 +1767,8 @@
       `<p>Deletes <b>on this device</b>:</p>
        <ul class="mt-1 list-disc space-y-0.5 pl-5">
          <li>your selection${n ? ` (${n} talk${n === 1 ? '' : 's'})` : ''} with times and notes</li>
-         ${hasGroup() ? `<li>${gs.list.length === 1 ? 'the group' : `all ${gs.list.length} groups`}, your name “${esc(myName())}” and your keys</li>` : ''}
+         ${hasGroup() ? `<li>${rg().length === 1 ? 'the group' : `all ${rg().length} groups`}, your name “${esc(myName())}” and your keys</li>` : ''}
+         ${solo() ? '<li>the connection to your other devices</li>' : ''}
          <li>settings and the stored schedule</li>
        </ul>
        <p class="mt-2"><b>Not affected:</b> your other devices${hasGroup() ? ' and the groups – your last shared plan stays visible there' : ''}. ${hasGroup() ? 'Without a device link you cannot rejoin here as the same person.' : ''}</p>
@@ -1653,6 +1785,8 @@
       Object.keys(localStorage).filter((k) => k.startsWith(DEMO ? KEY_PREFIX : 'fahrplan40c3')).forEach((k) => localStorage.removeItem(k));
       Object.keys(sessionStorage).filter((k) => k.startsWith(DEMO ? KEY_PREFIX : 'fahrplan40c3')).forEach((k) => sessionStorage.removeItem(k));
     } catch (e) { /* weiter */ }
+    clearTimeout(backupTimer);
+    await within(Promise.all([BACKUP_KEY].concat(DEMO ? [] : ['schedule', 'extra']).map((k) => DB.del(k))), 1500);
     // Offline-Speicher nur mit Netz leeren – sonst ginge die Seite offline gar nicht mehr
     if (navigator.onLine && window.caches) {
       try { await Promise.all((await caches.keys()).filter((k) => k.startsWith('fahrplan-')).map((k) => caches.delete(k))); } catch (e) { /* egal */ }
@@ -1664,7 +1798,7 @@
   // Einmaliger Hinweis beim ersten Start als Web-App (eigener Speicher, Gruppe fehlt)
   const APP_INTRO_KEY = 'fahrplan40c3:appIntro';
   async function appFirstRun() {
-    if (!STANDALONE || hasGroup()) return;
+    if (!STANDALONE || hasSync()) return;
     try { if (localStorage.getItem(APP_INTRO_KEY)) return; localStorage.setItem(APP_INTRO_KEY, '1'); } catch (e) { return; }
     if ($('#dialog-root').innerHTML) return;
     const n = Object.keys(store.sel).length;
@@ -1733,10 +1867,16 @@
     location.hash = frag;
   }
 
+  // Gemerkter Talk, der im geladenen Fahrplan fehlt: was beim Merken bekannt war
+  function missLabel(c) {
+    const k = (store.meta.known || {})[looseHex(c)], title = k ? k.t : (store.meta.titles || {})[c];
+    if (!title) return `Code <code>${esc(c)}</code>`;
+    return `${esc(title)}${k ? `<span class="block text-xs opacity-80">${esc(fWeekdayShort.format(k.s))} ${hm(k.s)}–${endHm(k.s, k.e)} · ${esc(k.r || L('Ort noch offen', 'Location TBD'))}</span>` : ''}`;
+  }
   function renderMine() {
     const list = myEvents();
     const miss = missing();
-    const unsure = loadFailed || loading || !navigator.onLine;   // vielleicht nur noch nicht geladen
+    const unsure = loadFailed || extraFailed || loading || !navigator.onLine;   // vielleicht nur noch nicht geladen
     const states = myStates();
     const t = now();
     const skipped = list.filter((e) => states[e.guid].st === 'skip');
@@ -1805,7 +1945,7 @@
       </div>`;
 
     const whichBox = unclear().map((c) => `
-      <div class="mt-4 rounded-xl border border-amber-300 bg-amber-50 p-3 text-sm dark:border-amber-500/40 dark:bg-amber-500/10">
+      <div data-notice class="mt-4 rounded-xl border border-amber-300 bg-amber-50 p-3 text-sm dark:border-amber-500/40 dark:bg-amber-500/10">
         <strong>${L('Welchen Termin hattest du gemerkt?', 'Which event did you save?')}</strong>
         <p class="mt-0.5">${L(`Die Nummer ${esc(c.slice(2))} gehört im Fahrplan inzwischen zu mehreren Veranstaltungen.`, `Number ${esc(c.slice(2))} now belongs to several events in the schedule.`)}${store.sel[c].note ? ` <span class="opacity-70">(${esc(store.sel[c].note)})</span>` : ''}</p>
         <div class="mt-2 grid gap-1.5">
@@ -1815,12 +1955,12 @@
         </div>
       </div>`).join('');
     const missBox = miss.length ? `
-      <div class="mt-4 rounded-xl border border-amber-300 bg-amber-50 p-3 text-sm dark:border-amber-500/40 dark:bg-amber-500/10">
+      <div data-notice class="mt-4 rounded-xl border border-amber-300 bg-amber-50 p-3 text-sm dark:border-amber-500/40 dark:bg-amber-500/10">
         <div class="flex items-start gap-2">${icon('alert', 'size-4 mt-0.5 text-amber-600')}
           <div class="min-w-0 flex-1"><strong>${unsure
             ? L(`${miss.length} ${miss.length > 1 ? 'gemerkte Talks fehlen' : 'gemerkter Talk fehlt'} im geladenen Fahrplan:`, `${miss.length} saved talk${miss.length > 1 ? 's are' : ' is'} missing from the loaded schedule:`)
             : L(`${miss.length} gewählte${miss.length > 1 ? '' : 'r'} Talk${miss.length > 1 ? 's sind' : ' ist'} nicht mehr im Fahrplan:`, `${miss.length} selected talk${miss.length > 1 ? 's are' : ' is'} no longer in the schedule:`)}</strong>
-            <ul class="mt-1 list-disc pl-5">${miss.map((c) => `<li class="wrap-anywhere">${(store.meta.titles || {})[c] ? esc(store.meta.titles[c]) : `Code <code>${esc(c)}</code>`}${store.sel[c].note ? ` <span class="opacity-70">(${esc(store.sel[c].note)})</span>` : ''}</li>`).join('')}</ul>
+            <ul class="mt-1 list-disc pl-5">${miss.map((c) => `<li class="wrap-anywhere">${missLabel(c)}${store.sel[c].note ? ` <span class="opacity-70">(${esc(store.sel[c].note)})</span>` : ''}</li>`).join('')}</ul>
             ${unsure ? `<p class="mt-1">${L('Sie bleiben gespeichert und erscheinen wieder, sobald der neue Fahrplan geladen ist.', 'They stay saved and show up again once the new schedule has loaded.')}</p>` : ''}
           </div>
           ${unsure ? '' : `<button type="button" data-action="drop-missing" class="${btnSoft} py-1">${L('Entfernen', 'Remove')}</button>`}
@@ -1829,7 +1969,7 @@
 
     const changed = list.filter((e) => changedInfo(e));
     const changedBox = changed.length ? `
-      <div class="mt-4 rounded-xl border border-sky-300 bg-sky-50 p-3 text-sm dark:border-sky-500/40 dark:bg-sky-500/10">
+      <div data-notice class="mt-4 rounded-xl border border-sky-300 bg-sky-50 p-3 text-sm dark:border-sky-500/40 dark:bg-sky-500/10">
         <div class="flex items-start gap-2">${icon('refresh', 'size-4 mt-0.5 text-sky-600')}
           <div class="flex-1"><strong>${L('Im Fahrplan geändert:', 'Changed in the schedule:')}</strong>
             <ul class="mt-1 list-disc pl-5">${changed.map((e) => `<li><button type="button" data-open="${esc(e.guid)}" class="underline underline-offset-2">${esc(e.title)}</button> – ${esc(changedInfo(e))}</li>`).join('')}</ul>
@@ -2289,7 +2429,7 @@
           : bars(s.buddies.map((b) => ({
             label: `<span class="mr-1.5 inline-grid size-5 place-items-center rounded-full align-middle text-[10px] font-semibold text-white" style="background:${memberColor(b.pk)}" aria-hidden="true">${esc(initials(b.name))}</span>${esc(b.name)}`,
             v: b.n, value: nTalks(b.n),
-            sub: [b.n ? L(`${minText(b.min)} zusammen`, `${minText(b.min)} together`) : L('noch nichts gemeinsam', 'nothing in common yet'), gs.list.length > 1 && gById(b.gid) ? esc(gLabel(gById(b.gid))) : ''].filter(Boolean).join(' · '),
+            sub: [b.n ? L(`${minText(b.min)} zusammen`, `${minText(b.min)} together`) : L('noch nichts gemeinsam', 'nothing in common yet'), rg().length > 1 && gById(b.gid) ? esc(gLabel(gById(b.gid))) : ''].filter(Boolean).join(' · '),
           })), buddyTop);
       body = `
         <div class="mt-4 grid grid-cols-2 gap-2 lg:grid-cols-3">
@@ -2454,7 +2594,7 @@
 
             ${hasGroup() && othersFor(e).length ? `
             <div class="mt-4">
-              <h3 class="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">${gs.list.length > 1 ? L('Aus deinen Gruppen dabei', 'From your groups') : L('Aus deiner Gruppe dabei', 'From your group')}</h3>
+              <h3 class="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">${rg().length > 1 ? L('Aus deinen Gruppen dabei', 'From your groups') : L('Aus deiner Gruppe dabei', 'From your group')}</h3>
               <div class="mt-2 flex flex-wrap gap-2">${othersFor(e).map((o) => `<span class="inline-flex items-center gap-1.5 text-sm"><span class="grid size-6 place-items-center rounded-full text-[10px] font-semibold text-white" style="background:${memberColor(o.pk)}">${esc(initials(o.name))}</span>${esc(o.name)} <span class="text-xs tabular-nums text-slate-500">${hm(o.w.from)}–${hm(o.w.to)}${o.maybe ? ` · ${L('vielleicht', 'maybe')}` : ''}</span></span>`).join('')}</div>
             </div>` : ''}
 
@@ -2608,12 +2748,11 @@
 
   // Teilen: die Adresse IST der Fahrplan (#/mein?t=CODE~komme~gehe~notiz,…)
   async function doShare() {
-    if (sharing()) {
+    if (hasSync() || Object.keys(store.sel).length) {
       const c = await askChoice(L('Link teilen', 'Share link'), L('Wofür ist der Link?', 'What is the link for?'),
         [{ id: 'device', label: L('Für mich – aufs Handy', 'For me – to my phone'), primary: true },
-         { id: 'plan', label: L('Fahrplan zeigen (nur lesen)', 'Show schedule (read only)') },
-         { id: 'invite', label: L('In eine Gruppe einladen', 'Invite to a group') },
-         { id: null, label: L('Abbrechen', 'Cancel') }]);
+         { id: 'plan', label: L('Fahrplan zeigen (nur lesen)', 'Show schedule (read only)') }]
+          .concat(rg().some((g) => g.name && g.meSk) ? [{ id: 'invite', label: L('In eine Gruppe einladen', 'Invite to a group') }] : [], [{ id: null, label: L('Abbrechen', 'Cancel') }]));
       if (c === 'device') return showDevice();
       if (c === 'invite') return showInvite(await pickGroup(L('Einladen', 'Invite')));
       if (c !== 'plan') return;
@@ -2644,7 +2783,8 @@
   //           des neuesten bekannten eigenen Events), baseP (dessen Plan), syncedKey
   // gs.list = [{ id, skHex, label, meSk, mePk, name, sharedKey, needsShare,
   //             lastLoad, lastSave, loadError, saveError, members: {pk: {name, p, created_at}},
-  //             rm: {pk: created_at} von mir gelöschte Mitglieder }]
+  //             rm: {pk: created_at} von mir gelöschte Mitglieder,
+  //             solo: nur meine eigenen Geräte, keine Gruppe }]
   const newId = () => Array.from(crypto.getRandomValues(new Uint8Array(6)), (b) => b.toString(16).padStart(2, '0')).join('');
   let gs = loadGroups();
   let members = {}; // pk -> { name, created_at, sel, gid } (entpackt, ohne mich, aus allen Gruppen)
@@ -2671,18 +2811,22 @@
   }
   function saveGroups() {
     if (resetting) return;
-    try {
-      localStorage.setItem(GROUPS_KEY, JSON.stringify(gs));
-      localStorage.removeItem(OLD_GROUP_KEY);
-      groupInUrl = false;
-    } catch (e) { groupInUrl = gs.list.length > 0; }
+    groupInUrl = !lsPut(GROUPS_KEY, JSON.stringify(gs)) && hasGroup();
+    try { localStorage.removeItem(OLD_GROUP_KEY); } catch (e) { /* gesperrt */ }
+    backupSoon();
   }
-  const hasGroup = () => gs.list.length > 0;
+  // Geräte lassen sich auch ohne Gruppe verbinden: Dafür steht in gs.list ein Eintrag
+  // mit solo: true, eine Gruppe nur für mich. Er wird abgeglichen wie eine Gruppe, taucht
+  // in der Oberfläche aber nicht als solche auf. rg() = nur die echten Gruppen.
+  const rg = () => gs.list.filter((g) => !g.solo);
+  const solo = () => gs.list.find((g) => g.solo) || null;
+  const hasSync = () => gs.list.length > 0;
+  const hasGroup = () => gs.list.some((g) => !g.solo);
   const gById = (id) => gs.list.find((g) => g.id === id) || null;
-  const gLabel = (g) => g.label || (gs.list.length > 1 ? L(`Gruppe ${gs.list.indexOf(g) + 1}`, `Group ${gs.list.indexOf(g) + 1}`) : L('Gruppe', 'Group'));
+  const gLabel = (g) => g.label || (rg().length > 1 ? L(`Gruppe ${rg().indexOf(g) + 1}`, `Group ${rg().indexOf(g) + 1}`) : L('Gruppe', 'Group'));
   // Teilt dieses Gerät gerade seinen Plan in mindestens eine Gruppe?
   function sharing() { try { return gs.list.some((g) => g.name && g.meSk); } catch (e) { return false; } }
-  const myName = () => gs.me.name || (gs.list.find((g) => g.name) || {}).name || '';
+  const myName = () => gs.me.name || (rg().find((g) => g.name) || {}).name || '';
 
   const inviteUrl = (g) => location.origin + location.pathname + '#/mein?g=' + g.skHex + (g.label ? '&gn=' + encodeURIComponent(g.label) : '');
   // Geräte-Link: ALLE Gruppen mit MEINEM jeweiligen privaten Schlüssel + Name.
@@ -2690,8 +2834,9 @@
   // Der Link trägt außerdem den aktuellen Plan dieses Geräts (Master-Version)
   // und seinen Zeitpunkt (t): Neuere Stände aus den Gruppen gewinnen später trotzdem.
   const deviceUrl = () => location.origin + location.pathname
-    + '#/mein?gs=' + gs.list.filter((g) => g.meSk).map((g) => [g.skHex, g.meSk, encodeURIComponent(g.label || ''), encodeURIComponent(g.name || '')].join(':')).join(',')
+    + '#/mein?gs=' + gs.list.filter((g) => g.meSk).map((g) => [g.skHex, g.meSk, encodeURIComponent(g.label || ''), encodeURIComponent(g.solo ? '' : g.name || '')].concat(g.solo ? 's' : []).join(':')).join(',')
     + `&n=${encodeURIComponent(myName())}&p=${encodeSel(store.sel)}&t=${Math.floor(Date.now() / 1000)}`;
+  const SOLO_NAME = 'Gerät';   // steht nur verschlüsselt im eigenen Eintrag
   function deviceFromHash() {
     const q = location.hash.split('?')[1] || '';
     const hex = /^[0-9a-fA-F]{64}$/;
@@ -2700,7 +2845,7 @@
     const multi = rawParam(q, 'gs');
     if (multi) {
       list = multi.split(',').map((x) => x.split(':')).filter(([g, me]) => hex.test(g || '') && hex.test(me || ''))
-        .map(([g, me, label, name]) => ({ g: g.toLowerCase(), me: me.toLowerCase(), label: dec(label), name: dec(name) }));
+        .map(([g, me, label, name, kind]) => ({ g: g.toLowerCase(), me: me.toLowerCase(), label: dec(label), name: kind === 's' ? SOLO_NAME : dec(name), solo: kind === 's' }));
     } else {   // Geräte-Link bis Version 57: eine Gruppe
       const g = rawParam(q, 'g'), me = rawParam(q, 'ich');
       if (g && me && hex.test(g) && hex.test(me)) list = [{ g: g.toLowerCase(), me: me.toLowerCase(), label: '', name: '' }];
@@ -2839,31 +2984,41 @@
   // Der Plan aus dem Link ist die Master-Version: Nach Bestätigung ersetzt er
   // den Plan auf diesem Gerät vollständig (kein Zusammenführen mit Altem).
   async function adoptDevice(dev) {
-    if (dev.list.every((x) => gs.list.some((g) => g.skHex === x.g && g.meSk === x.me))) { save(); return false; }  // schon verbunden
+    if (dev.list.every((x) => gs.list.some((g) => g.skHex === x.g && g.meSk === x.me))) { save(); toast(L('Dieses Gerät ist schon verbunden', 'This device is already connected')); return false; }
     let master = null;
     try { master = dev.p ? await decodeP(dev.p) : null; } catch (e) { master = null; }
     const here = Object.keys(store.sel).length;
     const there = master ? Object.keys(master).length : null;
     const ts = (k) => `${k} talk${k === 1 ? '' : 's'}`;
-    const nG = dev.list.length;
-    const before = hasGroup() ? L(`Dieses Gerät ist bisher ${myName() ? `als „${esc(myName())}“ ` : ''}in ${gs.list.length === 1 ? 'einer Gruppe' : `${gs.list.length} Gruppen`} angemeldet. `, `This device is currently signed in ${myName() ? `as “${esc(myName())}” ` : ''}to ${gs.list.length === 1 ? 'a group' : `${gs.list.length} groups`}. `) : '';
+    const nG = dev.list.filter((x) => !x.solo).length;
+    const local = store.sel;
+    const more = master ? Object.keys(local).filter((k) => !master[k]).length : 0;   // nur hier gemerkt
+    const before = hasGroup() ? L(`Dieses Gerät ist bisher ${myName() ? `als „${esc(myName())}“ ` : ''}in ${rg().length === 1 ? 'einer Gruppe' : `${rg().length} Gruppen`} angemeldet. `, `This device is currently signed in ${myName() ? `as “${esc(myName())}” ` : ''}to ${rg().length === 1 ? 'a group' : `${rg().length} groups`}. `) : '';
     const what = master
       ? L(`Der Plan auf diesem Gerät${here ? ` (${here} Talk${here === 1 ? '' : 's'})` : ''} wird durch die Master-Version vom anderen Gerät (${there} Talk${there === 1 ? '' : 's'}) <b>ersetzt</b>.`,
         `The plan on this device${here ? ` (${ts(here)})` : ''} is <b>replaced</b> by the master version from the other device (${ts(there)}).`)
       : L('Der Plan auf diesem Gerät wird durch deinen geteilten Plan <b>ersetzt</b>.', 'The plan on this device is <b>replaced</b> by your shared plan.');
-    const c = await askChoice(L('Dieses Gerät verbinden?', 'Connect this device?'),
-      L(`${before}Du bist hier dann <b>${esc(dev.name || 'du')}</b> in ${nG === 1 ? 'deiner Gruppe' : `deinen ${nG} Gruppen`} und bearbeitest denselben Plan wie auf deinem anderen Gerät. ${what}`,
-        `${before}Here you will then be <b>${esc(dev.name || 'you')}</b> in your ${nG === 1 ? 'group' : `${nG} groups`} and edit the same plan as on your other device. ${what}`),
-      [{ id: 'yes', label: L('Ersetzen und verbinden', 'Replace and connect'), primary: true }, { id: null, label: L('Abbrechen', 'Cancel') }]);
+    const who = nG
+      ? L(`Du bist hier dann <b>${esc(dev.name || 'du')}</b> in ${nG === 1 ? 'deiner Gruppe' : `deinen ${nG} Gruppen`} und bearbeitest denselben Plan wie auf deinem anderen Gerät.`,
+        `Here you will then be <b>${esc(dev.name || 'you')}</b> in your ${nG === 1 ? 'group' : `${nG} groups`} and edit the same plan as on your other device.`)
+      : L('Danach bearbeitest du hier denselben Plan wie auf deinem anderen Gerät.', 'After that you edit the same plan here as on your other device.');
+    const how = more
+      ? L(`<b>${more} Talk${more === 1 ? '' : 's'}</b> hast du nur auf diesem Gerät gemerkt. Beim Zusammenführen bleiben sie und kommen auch auf das andere Gerät. Beim Ersetzen gilt nur der Plan vom anderen Gerät (${there} Talk${there === 1 ? '' : 's'}).`,
+        `<b>${ts(more)}</b> exist only on this device. Merging keeps them and adds them to the other device too. Replacing uses only the plan from the other device (${ts(there)}).`)
+      : what;
+    const c = await askChoice(L('Dieses Gerät verbinden?', 'Connect this device?'), `${before}${who} ${how}`,
+      (more ? [{ id: 'merge', label: L('Zusammenführen', 'Merge'), primary: true }, { id: 'yes', label: L('Ersetzen', 'Replace') }]
+        : [{ id: 'yes', label: here ? L('Ersetzen und verbinden', 'Replace and connect') : L('Verbinden', 'Connect'), primary: true }]).concat([{ id: null, label: L('Abbrechen', 'Cancel') }]));
     if (!c) { save(); toast(L('Nicht verbunden – dein Plan hier bleibt unverändert', 'Not connected – your plan here stays unchanged')); return false; }
     if (master) { store.sel = master; withDur(); }
     // Ausgangsstand = Master aus dem Link. Nur was danach in einer Gruppe
     // gespeichert wurde (neuer als t), überschreibt ihn beim ersten Abgleich.
     gs.me = { name: dev.name || gs.me.name, base: master ? dev.t : 0, baseP: master ? encodeSel(store.sel) : null, syncedKey: selKey(store.sel) };
+    if (c === 'merge') { store.sel = mergeSel(local, store.sel); withDur(); }   // zählt als Änderung hier und wird geteilt
     for (const x of dev.list) {
       const have = gs.list.find((g) => g.skHex === x.g);
       if (have) Object.assign(have, { meSk: x.me, mePk: null, name: x.name, label: have.label || x.label, sharedKey: null, members: {} });
-      else gs.list.push({ id: newId(), skHex: x.g, label: x.label, meSk: x.me, mePk: null, name: x.name, sharedKey: null, members: {} });
+      else gs.list.push({ id: newId(), skHex: x.g, label: x.label, meSk: x.me, mePk: null, name: x.name, solo: x.solo, sharedKey: null, members: {} });
     }
     await setMembers();
     saveGroups(); save();
@@ -2883,7 +3038,8 @@
     const missing = gs.list.find((g) => g.meSk && !g.name);
     if (missing && !(await ensureIdentity(missing))) return;
     render();
-    toast(L(`Verbunden: Du bist hier „${myName()}“ – dein Plan wird zwischen deinen Geräten abgeglichen`, `Connected: you are “${myName()}” here – your plan syncs between your devices`));
+    toast(hasGroup() ? L(`Verbunden: Du bist hier „${myName()}“ – dein Plan wird zwischen deinen Geräten abgeglichen`, `Connected: you are “${myName()}” here – your plan syncs between your devices`)
+      : L('Verbunden: Dein Plan wird zwischen deinen Geräten abgeglichen', 'Connected: your plan syncs between your devices'));
   }
 
   // Nach dem Beitritt: Name festlegen, eigenen Plan teilen, Gruppen laden
@@ -2955,7 +3111,7 @@
   // Alle Pläne holen. Mein eigener Plan wird nur übernommen, wenn er in einer
   // Gruppe neuer ist (z. B. vom anderen Gerät) – nie fremde Pläne in meinen.
   async function loadAll(auto) {
-    if (!hasGroup()) return false;
+    if (!hasSync()) return false;
     const G = await groupLib();
     const res = await fetchGroups(G);
     if (res.every((x) => x.err)) { saveGroups(); throw new Error(res[0].err); }
@@ -2986,7 +3142,7 @@
   const SYNC_MS = 60 * 1000;
   let syncing = false;
   async function groupSync() {
-    if (DEMO || !hasGroup() || syncing || groupUi.busy || groupUi.saving || !navigator.onLine || document.visibilityState !== 'visible') return;
+    if (DEMO || !hasSync() || syncing || groupUi.busy || groupUi.saving || !navigator.onLine || document.visibilityState !== 'visible') return;
     if ($('#dialog-root').innerHTML) return;
     syncing = true;
     const before = {};
@@ -2999,7 +3155,7 @@
       let gone = false;
       for (const g of gs.list) {
         const old = before[g.id] || {};
-        const where = gs.list.length > 1 ? ` (${gLabel(g)})` : '';
+        const where = rg().length > 1 ? ` (${gLabel(g)})` : '';
         for (const [pk, m] of Object.entries(g.members || {})) {
           if (pk === g.mePk) continue;
           if (!old[pk]) changes.push(L(`${m.name} ist beigetreten${where}`, `${m.name} joined${where}`));
@@ -3029,7 +3185,7 @@
   // anderen Gerät und einen eindeutig neueren Zeitstempel gelesen.
   async function shareAll() {
     for (const g of gs.list) {
-      if ((!g.meSk || !g.name) && (myName() || g === gs.list[0])) { if (!(await ensureIdentity(g))) return; }
+      if ((!g.meSk || !g.name) && (myName() || g === rg()[0])) { if (!(await ensureIdentity(g))) return; }
     }
     const G = await groupLib();
     const res = await fetchGroups(G);
@@ -3127,7 +3283,7 @@
         : `<span class="${muted}">${L('teilt gleich …', 'sharing soon …')}</span>`;
     }
     const at = groupUi.savedAt || (gs.me.base ? gs.me.base * 1000 : 0);
-    return at ? `<span class="${muted}">${icon('check', 'size-3 inline')} ${L('geteilt', 'shared')} ${fTime.format(at)}</span>` : '';
+    return at ? `<span class="${muted}">${icon('check', 'size-3 inline')} ${hasGroup() ? L('geteilt', 'shared') : L('abgeglichen', 'synced')} ${fTime.format(at)}</span>` : '';
   }
   function paintSaveState() {
     if (!data) return;
@@ -3149,18 +3305,18 @@
   }
   // Welche Gruppe? Bei nur einer gar nicht erst fragen.
   async function pickGroup(title) {
-    if (gs.list.length < 2) return gs.list[0] || null;
+    if (rg().length < 2) return rg()[0] || null;
     const c = await askChoice(title, L('Welche Gruppe?', 'Which group?'),
-      gs.list.map((g, i) => ({ id: g.id, label: gLabel(g), primary: i === 0 })).concat([{ id: null, label: L('Abbrechen', 'Cancel') }]));
+      rg().map((g, i) => ({ id: g.id, label: gLabel(g), primary: i === 0 })).concat([{ id: null, label: L('Abbrechen', 'Cancel') }]));
     return c ? gById(c) : null;
   }
   async function renameMe(g) {
     if (!g) return;
-    const name = await askName(L('Eigenen Namen ändern', 'Change your name'), gs.list.length > 1
+    const name = await askName(L('Eigenen Namen ändern', 'Change your name'), rg().length > 1
       ? L(`So sehen dich die anderen in „${gLabel(g)}“.`, `This is how the others see you in “${gLabel(g)}”.`)
       : L('So sehen dich die anderen im Gesamtplan.', 'This is how the others see you in the group plan.'), g.name);
     if (!name || name === g.name) return;
-    if (gs.list.length === 1 || gs.me.name === g.name) gs.me.name = name;
+    if (rg().length === 1 || gs.me.name === g.name) gs.me.name = name;
     g.name = name; g.needsShare = true; saveGroups();
     await runGroup('save', shareAll);
   }
@@ -3193,23 +3349,44 @@
       return qr.createSvgTag({ cellSize: 4, margin: 2, scalable: true });
     } catch (e) { return ''; }   // offline: dann eben nur der Link
   }
+  // Verbindung nur zwischen den eigenen Geräten anlegen (ohne Gruppe, ohne Namen)
+  async function startSolo() {
+    try {
+      const G = await groupLib();
+      const k = await G.newKey(), me = await G.newKey();
+      gs.list.push({ id: newId(), skHex: k.skHex, label: '', solo: true, meSk: me.skHex, mePk: me.pkHex, name: SOLO_NAME, sharedKey: null, needsShare: true, members: {} });
+      saveGroups();
+      return true;
+    } catch (e) { toast((e && e.message) || String(e), 'error'); return false; }
+  }
+  // Trennt nur dieses Gerät. Der Plan bleibt hier und auf den anderen Geräten.
+  async function stopSolo() {
+    const c = await askChoice(L('Geräte trennen?', 'Disconnect devices?'), L('Dieses Gerät gleicht deinen Plan dann nicht mehr mit deinen anderen Geräten ab. Der Plan bleibt auf allen Geräten erhalten.', 'This device then no longer syncs your plan with your other devices. The plan stays on all devices.'),
+      [{ id: 'yes', label: L('Trennen', 'Disconnect'), danger: true }, { id: null, label: L('Abbrechen', 'Cancel') }]);
+    if (!c) return;
+    gs.list = rg();
+    if (!gs.list.length) Object.assign(gs.me, { base: 0, baseP: null, syncedKey: null });
+    saveGroups(); save(); render();
+    toast(L('Getrennt', 'Disconnected'));
+  }
   async function showDevice() {
-    if (!hasGroup()) return;
+    if (!hasSync() && !(await startSolo())) return;
     for (const g of gs.list) if (!(g.meSk && g.name) && !(await ensureIdentity(g))) return;
+    if (groupDirty()) { clearTimeout(autoTimer); autoSave(); }
     const url = deviceUrl();
     const svg = await qrSvg(url);
-    const nG = gs.list.length;
+    const nG = rg().length;
     const name = esc(myName());
-    const c = await askChoice(L('Auf dein Smartphone mitnehmen', 'Take it to your phone'),
+    const c = await askChoice(nG ? L('Auf dein Smartphone mitnehmen', 'Take it to your phone') : L('Geräte verbinden', 'Connect devices'),
       `<p class="rounded-lg bg-amber-50 p-2 text-xs text-amber-800 dark:bg-amber-500/10 dark:text-amber-300">${icon('alert', 'size-3.5 inline')} ${L('Nur an dich selbst schicken – wer diesen Link hat, kann deinen Plan ändern. Für andere gibt es „Einladen“.', 'Only send this to yourself – anyone with this link can change your plan. For others there is “Invite”.')}</p>
        ${svg ? `<div class="mx-auto my-2 w-40 rounded-lg bg-white p-2 sm:w-52 [&_svg]:h-auto [&_svg]:w-full">${svg}</div><p class="text-center text-xs text-slate-500">${L('Mit der Handy-Kamera scannen', 'Scan with your phone camera')}</p>` : ''}
-       <p class="mt-2">${L(`Öffne diesen Link auf deinem anderen Gerät. Dort bist du dann ebenfalls <b>${name}</b> in ${nG === 1 ? 'deiner Gruppe' : `allen ${nG} Gruppen`} und bearbeitest denselben Plan. Dein jetziger Plan ist die <b>Master-Version</b>: Nach einer Bestätigung ersetzt er den Plan auf dem anderen Gerät. Danach werden Änderungen automatisch abgeglichen.`, `Open this link on your other device. There you are also <b>${name}</b> in ${nG === 1 ? 'your group' : `all ${nG} groups`} and edit the same plan. Your current plan is the <b>master version</b>: after you confirm, it replaces the plan on the other device. After that, changes sync automatically.`)}</p>
+       <p class="mt-2">${!nG ? L('Öffne diesen Link auf deinem anderen Gerät. Danach haben beide denselben Plan, und Änderungen kommen auf beiden an. Dein Plan geht dafür verschlüsselt über öffentliche Server (Nostr-Relays).', 'Open this link on your other device. After that both have the same plan, and changes show up on both. For this your plan travels encrypted over public servers (Nostr relays).') : L(`Öffne diesen Link auf deinem anderen Gerät. Dort bist du dann ebenfalls <b>${name}</b> in ${nG === 1 ? 'deiner Gruppe' : `allen ${nG} Gruppen`} und bearbeitest denselben Plan. Dein jetziger Plan ist die <b>Master-Version</b>: Nach einer Bestätigung ersetzt er den Plan auf dem anderen Gerät. Danach werden Änderungen automatisch abgeglichen.`, `Open this link on your other device. There you are also <b>${name}</b> in ${nG === 1 ? 'your group' : `all ${nG} groups`} and edit the same plan. Your current plan is the <b>master version</b>: after you confirm, it replaces the plan on the other device. After that, changes sync automatically.`)}</p>
        <p class="mt-2 text-xs text-slate-500 dark:text-slate-400">${L('Home-Bildschirm-App auf diesem iPhone? Sie hat einen eigenen Speicher: Link kopieren und in der App unter <b>Link einfügen</b> einsetzen.', 'Home screen app on this iPhone? It has its own storage: copy the link and paste it in the app under <b>Paste link</b>.')}</p>
        <input readonly value="${esc(url)}" class="${inputCls} mt-3 font-mono text-xs" onclick="this.select()">`,
       [{ id: 'copy', label: navigator.share && matchMedia('(pointer: coarse)').matches ? L('Link senden', 'Send link') : L('Link kopieren', 'Copy link'), primary: true }, { id: null, label: L('Fertig', 'Done') }]);
     if (c !== 'copy') return;
     if (navigator.share && matchMedia('(pointer: coarse)').matches) {
-      try { await navigator.share({ title: L(`Mein Fahrplan (${myName()})`, `My schedule (${myName()})`), url }); return; } catch (e) { /* abgebrochen */ }
+      try { await navigator.share({ title: myName() ? L(`Mein Fahrplan (${myName()})`, `My schedule (${myName()})`) : L('Mein Fahrplan', 'My schedule'), url }); return; } catch (e) { /* abgebrochen */ }
     }
     try { await navigator.clipboard.writeText(url); toast(L('Geräte-Link kopiert – nur für dich', 'Device link copied – just for you')); } catch (e) { toast(L('Kopieren nicht möglich – bitte markieren und kopieren', 'Copying not possible – please select and copy'), 'warn'); }
   }
@@ -3296,7 +3473,7 @@
   function groupHealth(g) {
     if (g) return gHealth(g);
     if (!hasGroup()) return null;
-    const hs = gs.list.map(gHealth);
+    const hs = rg().map(gHealth);
     if (groupUi.error && groupDirty()) hs.unshift({ level: 'error', label: L('Fehler', 'Error'), why: groupUi.error });
     return hs.find((h) => h.level === 'error') || hs.find((h) => h.level === 'warn') || hs[0];
   }
@@ -3315,8 +3492,8 @@
   }, true);
   function sideGroups() {
     const b = groupUi.busy;
-    const head = `<span class="text-xs font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500">${gs.list.length > 1 ? L('Gruppen', 'Groups') : L('Gruppe', 'Group')}</span>`;
-    const rows = gs.list.map((g) => {
+    const head = `<span class="text-xs font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500">${rg().length > 1 ? L('Gruppen', 'Groups') : L('Gruppe', 'Group')}</span>`;
+    const rows = rg().map((g) => {
       const h = gHealth(g);
       return `<details data-side-gid="${esc(g.id)}" class="group/sg" ${sideGOpen.has(g.id) ? 'open' : ''}>
         <summary class="${sideItem} cursor-pointer list-none [&::-webkit-details-marker]:hidden">${icon('users', 'size-4')}
@@ -3370,9 +3547,9 @@
   let foldView = '';          // Ansicht, für die der Auf-/Zu-Zustand gilt
   function renderGroupCard(compact = false) {
     const n = Object.keys(members).length;
-    const title = gs.list.length > 1 ? L(`${gs.list.length} Gruppen`, `${gs.list.length} groups`) : hasGroup() ? esc(gLabel(gs.list[0])) : '';
+    const title = rg().length > 1 ? L(`${rg().length} Gruppen`, `${rg().length} groups`) : hasGroup() ? esc(gLabel(rg()[0])) : '';
     const details = hasGroup()
-      ? `<ul class="space-y-1.5">${gs.list.map((g) => {
+      ? `<ul class="space-y-1.5">${rg().map((g) => {
           const h = gHealth(g);
           const errs = g.lastSave && g.lastSave.errors && g.lastSave.errors.length && g.members && g.members[g.mePk] && g.lastSave.created_at === g.members[g.mePk].created_at ? g.lastSave.errors : [];
           return `<li>
@@ -3489,7 +3666,7 @@
           <span class="flex shrink-0 items-center -space-x-1.5">${dots}${list.length > 5 ? `<span class="pl-3 text-xs text-slate-500 dark:text-slate-400">+${list.length - 5}</span>` : ''}</span>
           <span class="shrink-0 text-slate-400 transition-transform group-open/ot:rotate-180">${icon('chevron', 'size-4')}</span>
         </summary>
-        <ul class="divide-y divide-slate-100 border-t border-slate-100 px-3 dark:divide-ink-850 dark:border-ink-800">${list.map((p) => personRow(p, t, gs.list.length > 1 && gById(p.gid) ? gLabel(gById(p.gid)) : '')).join('')}</ul>
+        <ul class="divide-y divide-slate-100 border-t border-slate-100 px-3 dark:divide-ink-850 dark:border-ink-800">${list.map((p) => personRow(p, t, rg().length > 1 && gById(p.gid) ? gLabel(gById(p.gid)) : '')).join('')}</ul>
       </details>`;
   }
   // Auf-/Zugeklappt merken, solange man in der Ansicht bleibt (sie wird bei jedem Sync neu gezeichnet)
@@ -3502,8 +3679,8 @@
     const t = now();
     // Personen: ich (mit lokaler, auch ungespeicherter Auswahl) + die anderen
     if (gpScope !== 'all' && !gById(gpScope)) gpScope = 'all';
-    const scopeG = gpScope === 'all' ? (gs.list.length === 1 ? gs.list[0] : null) : gById(gpScope);
-    const people = [{ pk: (gs.list.find((g) => g.mePk) || {}).mePk || 'me', name: myName() || L('Du', 'You'), me: true, sel: withoutSkipped(store.sel), created_at: gs.me.base }]
+    const scopeG = gpScope === 'all' ? (rg().length === 1 ? rg()[0] : null) : gById(gpScope);
+    const people = [{ pk: (rg().find((g) => g.mePk) || {}).mePk || 'me', name: myName() || L('Du', 'You'), me: true, sel: withoutSkipped(store.sel), created_at: gs.me.base }]
       .concat(Object.entries(members).filter(([, m]) => gpScope === 'all' || m.gid === gpScope)
         .map(([pk, m]) => ({ pk, name: m.name, sel: m.sel, created_at: m.created_at }))
         .sort((a, b) => a.name.localeCompare(b.name, LANG)));
@@ -3572,8 +3749,8 @@
           <button type="button" data-action="group-load" ${groupUi.busy ? 'disabled' : ''} class="${btnSoft} py-1.5">${icon('refresh', 'size-4')}${groupUi.busy === 'load' ? L('Lädt …', 'Loading …') : L('Aktualisieren', 'Refresh')}</button>
           <button type="button" data-action="group-invite" ${scopeG ? `data-gid="${esc(scopeG.id)}"` : ''} class="${btnSoft} py-1.5">${icon('share', 'size-4')}${L('Einladen', 'Invite')}</button>
         </div>
-        ${gs.list.length > 1 ? `<div class="no-print mt-3 flex gap-1 overflow-x-auto rounded-lg bg-slate-200/70 p-1 dark:bg-ink-850" role="tablist">
-          ${[{ id: 'all', label: L('Alle', 'All') }].concat(gs.list.map((g) => ({ id: g.id, label: gLabel(g), g }))).map((x) => {
+        ${rg().length > 1 ? `<div class="no-print mt-3 flex gap-1 overflow-x-auto rounded-lg bg-slate-200/70 p-1 dark:bg-ink-850" role="tablist">
+          ${[{ id: 'all', label: L('Alle', 'All') }].concat(rg().map((g) => ({ id: g.id, label: gLabel(g), g }))).map((x) => {
             const on = gpScope === x.id;
             return `<button type="button" role="tab" aria-selected="${on}" data-action="gp-scope" data-gid="${esc(x.id)}"
               class="inline-flex shrink-0 items-center gap-1.5 rounded-md px-3 py-1.5 text-sm font-medium transition-colors ${on ? 'bg-white text-slate-900 shadow-sm dark:bg-ink-700 dark:text-white' : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'}">${x.g ? groupDot(x.g) : ''}${esc(x.label)}</button>`;
@@ -3686,6 +3863,7 @@
   const HELP_EN = [
     ['start', 'star', 'Picking talks', `
       <p>In the <b>calendar</b> (all halls side by side) or the <b>list</b>, tap <b>＋</b> on a talk. An orange tick shows it is selected. Tap again to remove it.</p>
+      <p>Calendar, list and <b>My schedule</b> start at the current time. Tap the menu item again to get back there.</p>
       <ul>
         <li>Switch the <b>day</b> at the top. Under <b>“Rooms”</b> you can hide halls. With a mouse, <b>click and drag</b> between talks to move the calendar in any direction. On the far right, <b>“No fixed room”</b> lists events whose location is still open or only described.</li>
         <li><b>“Highlight mine only”</b> greys out everything else.</li>
@@ -3736,14 +3914,15 @@
         <li><b>Duplicates</b>, e.g. after rejoining: tap the person in the group plan and choose <b>Delete from the group</b>, or use <b>Delete a member</b> in the menu. The entry disappears for everyone; if the person changes their plan again, they are back.</li>
       </ul>`],
     ['handy', 'phone', 'Continue on your phone', `
-      <p>Planning on the laptop and want the same plan on your phone? In the menu under “Group”, tap <b>“To phone”</b> (or “For me – to my phone” under “Share link”) and scan the <b>QR code</b> with your phone.</p>
+      <p>Planning on the laptop and want the same plan on your phone? In the menu, tap <b>“Connect devices”</b> (with a group: “To phone”) or “For me – to my phone” under “Share link” and scan the <b>QR code</b> with your phone.</p>
       <ul>
         <li>On the phone you are then <b>the same person</b> with the same name in all your groups, not a second one.</li>
         <li>The plan from the sending device is the <b>master version</b>. When opened, the phone asks and, after you confirm, <b>replaces</b> the plan it had before. So there is only one state to start with.</li>
         <li>Changes <b>sync automatically</b> between your devices. If you change things on both, the changes are merged per talk.</li>
         <li>Send this link <b>only to yourself</b>: anyone who has it can change your plan. For others there is “Invite”.</li>
       </ul>
-      <p>Without a group the normal link is enough: it contains your plan but does not sync.</p>`],
+      <p>This works <b>without a group</b> too: your plan then syncs only between your own devices, encrypted. If both devices already have talks, you can merge them. To stop, choose “Disconnect devices” under “Advanced”.</p>
+      <p>Missing something? Under “Advanced” you see the version, the age of the schedule, the number of events and the last sync of this device.</p>`],
     ['daten', 'download', 'Export, import, calendar', `
       <ul>
         <li><b>Export as JSON</b> saves your plan as a file, <b>Import from JSON</b> loads it again, replacing or merging.</li>
@@ -3757,8 +3936,7 @@
       <p>If the app only shows codes like <code>id123</code>, copy the list and enter it again under <b>Paste link</b>, also on another device.</p>
       <p>On a phone you can add it like an app via “Share → Add to Home Screen”.</p>
       <ul>
-        <li><b>Without a group:</b> first open your plan in Safari and <i>then</i> add the page – your plan lives in the link and comes along.</li>
-        <li><b>With a group:</b> on the iPhone the app has its <b>own storage</b>, separate from Safari, and does not know your group at first. In Safari tap “Share link → For me – to my phone”, copy the link and paste it in the app under <b>“Paste link”</b>. After that you are the same person in the app.</li>
+        <li>On the iPhone the app has its <b>own storage</b>, separate from Safari, and does not know your plan and group at first. In Safari tap “Share link → For me – to my phone”, copy the link and paste it in the app under <b>“Paste link”</b>. After that both stay in sync, with or without a group.</li>
         <li>The iPhone always opens links and QR codes in Safari, never directly in the app. That is why you go via “Paste link”.</li>
         <li><b>Updates:</b> when there is a new version, the page shows “New version available” at the top. Tap <b>Reload</b> – your talks and your group are kept.</li>
       </ul>`],
@@ -3770,6 +3948,7 @@
     const sections = EN ? HELP_EN : [
       ['start', 'star', 'Talks auswählen', `
         <p>Im <b>Kalender</b> (alle Säle nebeneinander) oder in der <b>Liste</b> tippst du bei einem Talk auf <b>＋</b>. Ein orangefarbener Haken zeigt: gewählt. Nochmal tippen entfernt ihn.</p>
+        <p>Kalender, Liste und <b>Mein Fahrplan</b> starten bei der aktuellen Zeit. Nochmal auf den Menüpunkt tippen bringt dich dorthin zurück.</p>
         <ul>
           <li>Oben wechselst du den <b>Tag</b>. Unter <b>„Räume“</b> blendest du Säle aus. Mit der Maus verschiebst du den Kalender bei <b>gedrückter Taste</b> zwischen den Talks in alle Richtungen. Ganz rechts unter <b>„Ohne festen Raum“</b> stehen Events, deren Ort noch offen oder nur beschrieben ist.</li>
           <li><b>„Nur meine hervorheben“</b> graut alles andere aus.</li>
@@ -3820,14 +3999,15 @@
           <li><b>Dubletten</b>, z. B. nach erneutem Beitritt: Im Gesamtplan die Person antippen und <b>Aus der Gruppe löschen</b> wählen, oder im Menü <b>Mitglied löschen</b>. Der Eintrag verschwindet für alle; ändert die Person ihren Plan wieder, ist sie zurück.</li>
         </ul>`],
       ['handy', 'phone', 'Auf dem Handy weiterplanen', `
-        <p>Du planst am Laptop und willst denselben Plan auf dem Smartphone? Tippe links unter „Gruppe“ auf <b>„Aufs Handy“</b> (oder bei „Link teilen“ auf „Für mich – aufs Handy“) und scanne den <b>QR-Code</b> mit dem Handy.</p>
+        <p>Du planst am Laptop und willst denselben Plan auf dem Smartphone? Tippe im Menü auf <b>„Geräte verbinden“</b> (mit Gruppe: „Aufs Handy“) oder bei „Link teilen“ auf „Für mich – aufs Handy“ und scanne den <b>QR-Code</b> mit dem Handy.</p>
         <ul>
           <li>Auf dem Handy bist du dann <b>dieselbe Person</b> mit demselben Namen in allen deinen Gruppen, nicht eine zweite.</li>
           <li>Der Plan vom sendenden Gerät ist die <b>Master-Version</b>. Beim Öffnen fragt das Handy nach und <b>ersetzt</b> nach deiner Bestätigung den Plan, der dort bisher war. So gibt es zu Beginn nur einen Stand.</li>
           <li>Änderungen werden zwischen deinen Geräten <b>automatisch abgeglichen</b>. Änderst du auf beiden Geräten etwas, werden die Änderungen pro Talk zusammengeführt.</li>
           <li>Diesen Link <b>nur an dich selbst</b> schicken: Wer ihn hat, kann deinen Plan ändern. Für andere gibt es „Einladen“.</li>
         </ul>
-        <p>Ohne Gruppe reicht der normale Link: Er enthält deinen Plan, wird aber nicht abgeglichen.</p>`],
+        <p>Das geht auch <b>ohne Gruppe</b>: Dann gleicht die App deinen Plan verschlüsselt nur zwischen deinen eigenen Geräten ab. Haben beide schon Talks, kannst du sie zusammenführen. Beenden kannst du das unter „Erweitert“ mit „Geräte trennen“.</p>
+        <p>Fehlt etwas? Unter „Erweitert“ siehst du Version, Fahrplan-Stand, Anzahl der Events und den letzten Abgleich dieses Geräts.</p>`],
       ['daten', 'download', 'Export, Import, Kalender', `
         <ul>
           <li><b>Export als JSON</b> speichert deinen Plan als Datei, <b>Import aus JSON</b> lädt ihn wieder, als Ersatz oder zusammengeführt.</li>
@@ -3841,8 +4021,7 @@
         <p>Zeigt die App nur Codes wie <code>id123</code> an, kannst du die Liste kopieren und unter <b>Link einfügen</b> wieder eingeben, auch auf einem anderen Gerät.</p>
         <p>Am Handy kannst du sie über „Teilen → Zum Home-Bildschirm“ wie eine App ablegen.</p>
         <ul>
-          <li><b>Ohne Gruppe:</b> Öffne zuerst deinen Plan in Safari und füge die Seite <i>dann</i> hinzu – dein Plan steckt im Link und kommt mit.</li>
-          <li><b>Mit Gruppe:</b> Die App hat auf dem iPhone einen <b>eigenen Speicher</b>, getrennt von Safari, und kennt deine Gruppe zuerst nicht. In Safari „Link teilen → Für mich – aufs Handy“ antippen, den Link kopieren und in der App unter <b>„Link einfügen“</b> einsetzen. Danach bist du in der App dieselbe Person.</li>
+          <li>Die App hat auf dem iPhone einen <b>eigenen Speicher</b>, getrennt von Safari, und kennt deinen Plan und deine Gruppe zuerst nicht. In Safari „Link teilen → Für mich – aufs Handy“ antippen, den Link kopieren und in der App unter <b>„Link einfügen“</b> einsetzen. Danach bleiben beide auf demselben Stand, mit und ohne Gruppe.</li>
           <li>Links und QR-Codes öffnet das iPhone immer in Safari, nie direkt in der App. Deshalb der Weg über „Link einfügen“.</li>
           <li><b>Updates:</b> Gibt es eine neue Version, zeigt die Seite oben „Neue Version verfügbar“. Ein Tipp auf <b>Neu laden</b> genügt – deine Talks und deine Gruppe bleiben erhalten.</li>
         </ul>`],
@@ -3869,6 +4048,55 @@
     }));
   }
 
+  // Liste und „Mein Fahrplan“ starten bei dem, was gerade läuft oder als Nächstes kommt.
+  // Liste: Laufende lange Workshops und Touren zählen nicht als Start, sonst stünden
+  // nach ihnen lauter beendete Talks. Offene Fragen und Hinweise über dem
+  // eigenen Plan (data-notice) gehen vor. null = oben bleiben.
+  function nowRow() {
+    const t = now();
+    let rows, hit;
+    if (route.view === 'liste') {
+      if (listState.q.trim()) return null;
+      rows = [...document.querySelectorAll('#list-results [data-open]')];
+      hit = rows.find((r) => { const e = data.byGuid[r.dataset.open]; return e && e.end > t && (e.start >= t || e.dur <= 75); });
+    } else if (route.view === 'mein') {
+      if (document.querySelector('#view [data-notice]')) return null;
+      const going = new Set(goingEvents().filter((e) => !isLong(win(e))).map((e) => e.guid));
+      rows = [...document.querySelectorAll('#view section [data-open]')].filter((r) => going.has(r.dataset.open));
+      hit = rows.find((r) => win(data.byGuid[r.dataset.open]).to > t);
+      hit = hit && (hit.closest('[data-slot]') || hit);
+      if (hit && hit.contains(rows[0])) return null;
+    }
+    return hit && hit !== rows[0] ? hit : null;
+  }
+  // Beim ersten Laden kommen Tailwind und der neue Fahrplan erst nach dem Zeichnen.
+  // Darum die Stelle kurz nachführen, bis jemand selbst scrollt oder tippt.
+  let stopJump = null;
+  function jumpToNow() {
+    if (stopJump) stopJump();
+    const main = $('#main'), view = route.view;
+    const place = () => {
+      if (route.view !== view) { stop(); return; }
+      const row = nowRow();
+      const head = view === 'liste' ? ($('#list-head')?.offsetHeight || 0) + (document.querySelector('#list-results h2')?.offsetHeight || 0) : 12;
+      main.scrollTop = row ? Math.max(0, main.scrollTop + row.getBoundingClientRect().top - main.getBoundingClientRect().top - head) : 0;
+    };
+    const watch = new ResizeObserver(place);
+    const events = ['wheel', 'touchstart', 'pointerdown', 'keydown'];
+    const timer = setTimeout(() => stop(), 3000);
+    function stop() {
+      clearTimeout(timer); watch.disconnect();
+      events.forEach((n) => window.removeEventListener(n, stop, true));
+      stopJump = null;
+    }
+    stopJump = stop;
+    events.forEach((n) => window.addEventListener(n, stop, { capture: true, passive: true }));
+    place();
+    watch.observe($('#view'));
+  }
+  // Tageszeile der Liste klebt unter dem Suchkopf statt dahinter
+  const headWatch = new ResizeObserver(() => { const h = $('#list-head'); if (h) $('#view').style.setProperty('--list-head', h.offsetHeight + 'px'); });
+
   function render(opts) {
     renderSidebar();
     renderTopbar();
@@ -3891,7 +4119,10 @@
     else if (route.view === 'statistik') renderStats();
     else if (route.view === 'anleitung') renderHelp();
     else renderSpeakers();
-    if (opts && opts.scroll) { if (route.view !== 'kalender') main.scrollTop = 0; }
+    if (opts && opts.scroll) {
+      if (route.view === 'liste' || route.view === 'mein') jumpToNow();
+      else if (route.view !== 'kalender') main.scrollTop = 0;
+    }
     else main.scrollTop = keep;
     renderModal();
     document.title = (route.e && data.byGuid[route.e] ? data.byGuid[route.e].title + ' · ' : '') + L('Mein Fahrplan · ', 'My schedule · ') + (data.acronym || '').toUpperCase();
@@ -3929,16 +4160,17 @@
     'stat-range': (t) => { statPast = !!t.dataset.past; render(); },
     'map-in': () => zoomMap(1.6),
     'map-out': () => zoomMap(1 / 1.6),
-    'list-day': (t) => { listState.day = t.dataset.day; renderList(); },
+    'list-day': (t) => { listState.day = t.dataset.day; renderList(); jumpToNow(); },
     'list-prog': (t) => {
       listState.prog = listState.prog === t.dataset.prog ? '' : t.dataset.prog;
       // Eine Kategorie aus dem anderen Teil des Programms ergäbe eine leere Liste
       if (listState.prog && !data.events.some((e) => progOf(e) === listState.prog && categoryOf(e) === listState.track)) listState.track = '';
       renderList();
+      jumpToNow();
     },
-    'list-mine': () => { listState.mine = !listState.mine; renderList(); },
+    'list-mine': () => { listState.mine = !listState.mine; renderList(); jumpToNow(); },
     'list-filters': () => { listState.open = !listState.open; renderList(); },
-    'list-reset': () => { Object.assign(listState, { q: '', day: '', prog: '', track: '', room: '', lang: '', mine: false }); renderList(); },
+    'list-reset': () => { Object.assign(listState, { q: '', day: '', prog: '', track: '', room: '', lang: '', mine: false }); renderList(); jumpToNow(); },
     'cal-rooms': () => { calRoomsOpen = !calRoomsOpen; render(); },
     'cal-rooms-all': () => { store.settings.hiddenRooms = []; save(); render(); },
     room: (t) => {
@@ -3966,6 +4198,7 @@
     'group-device': () => { actions['close-menu'](); showDevice(); },
     'paste-link': () => { actions['close-menu'](); pasteLink(); },
     'group-join': () => { actions['close-menu'](); pasteLink(true); },
+    'device-stop': () => { actions['close-menu'](); stopSolo(); },
     'reset-device': () => { actions['close-menu'](); resetDevice(); },
     'gp-person': (t) => {
       const h = new Set(store.settings.gpHidden || []);
@@ -4003,6 +4236,9 @@
   };
 
   document.addEventListener('click', (ev) => {
+    // Nochmal auf den aktiven Menüpunkt tippen: zurück zur aktuellen Zeit
+    const nav = ev.target.closest('#bottomnav a, #sidebar nav a');
+    if (nav && nav.hash === location.hash && !route.e) render({ scroll: true });
     const t = ev.target.closest('[data-toggle],[data-open],[data-action]');
     if (!t || t.closest('#dialog-root')) return;
     if (t.dataset.toggle) { ev.preventDefault(); ev.stopPropagation(); toggleSel(data.byGuid[t.dataset.toggle]); return; }
@@ -4038,6 +4274,7 @@
     if (t.matches('select[data-filter], input[type="checkbox"][data-filter]')) {
       listState[t.dataset.filter] = t.type === 'checkbox' ? t.checked : t.value;
       renderList();
+      jumpToNow();
       return;
     }
     if (t.matches('#modal-root [data-field]')) {
@@ -4061,7 +4298,7 @@
   });
   document.addEventListener('input', (ev) => {
     const t = ev.target;
-    if (t.matches('input[data-filter="q"]')) { listState.q = t.value; renderListResults(); }
+    if (t.matches('input[data-filter="q"]')) { listState.q = t.value; renderListResults(); jumpToNow(); }
     if (t.matches('input[data-speaker-q]')) { speakerQuery = t.value; renderSpeakerResults(); }
     if (t.matches('#modal-root textarea[data-field="note"]')) {
       const e = data.byGuid[route.e]; const s = e && store.sel[e.code]; if (s) { s.note = t.value; save(); }
@@ -4081,8 +4318,20 @@
   }, 10 * 60 * 1000);
   // Gruppe: jede Minute im Hintergrund abgleichen, solange die Seite sichtbar ist
   setInterval(() => syncSoon(SYNC_MS - 5000), SYNC_MS);
+  let hiddenAt = 0;
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible') { applyTheme(); render(); syncSoon(15 * 1000); if (loadFailed && !retryTimer) refresh(false); }
+    if (document.visibilityState === 'hidden') {
+      hiddenAt = Date.now();
+      // iOS hält die App gleich an: Änderungen jetzt sichern und teilen, nicht erst nach der Wartezeit
+      backupNow();
+      if (groupDirty()) { clearTimeout(autoTimer); autoSave(); }
+      return;
+    }
+    applyTheme(); render();
+    // Nach einer längeren Pause sind die Verbindungen zu den Relays oft tot, ohne dass es auffällt
+    if (Date.now() - hiddenAt > 30 * 1000 && !syncing && !groupUi.saving && !groupUi.busy && window.FahrplanGroup) window.FahrplanGroup.reconnect();
+    syncSoon(groupDirty() ? 0 : 15 * 1000);
+    if (Date.now() - lastTry > REOPEN_MS || ((loadFailed || extraFailed) && !retryTimer)) refresh(false);
   });
 
   // ---------------------------------------------------------------- Neue Version?
@@ -4151,11 +4400,10 @@
 
   (async () => {
     applyTheme();
-    let initial = null;
-    try { const c = localStorage.getItem(CACHE_KEY); if (c) initial = JSON.parse(c); } catch (e) { initial = null; }
-    const copy = window.FAHRPLAN_FALLBACK || null;
-    if (!initial || !initial.schedule || (copy && stampOf(copy) > stampOf(initial))) initial = copy;
-    if (initial) data = normalize(initial);
+    if (await restoreBackup()) { location.reload(); return; }   // localStorage war leer, die Kopie ist zurück
+    if (STANDALONE && navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => { /* egal */ });
+    await readSaved();
+    if (raw) data = normalize(raw);
     parseHash();
     if (data) {
       if (!location.hash.includes('day=')) route.day = defaultDay();
@@ -4163,15 +4411,20 @@
     }
     // Auswahl aus der Adresse; ohne p= → zuletzt benutzter Plan
     const q = location.hash.split('?')[1] || '';
+    // Der gespeicherte Plan gilt. Ist er nicht lesbar, bleibt der Rohwert liegen
+    try { store.sel = store.lastP ? await decodeP(store.lastP) : {}; }
+    catch (e) { store.sel = {}; store.meta.badP = store.lastP; }
     try {
+      // Das Symbol auf dem Home-Bildschirm öffnet immer den Link vom Tag des Anlegens, mit
+      // dem Plan von damals. Er zählt nur beim allerersten Start der App. Genauso wenig
+      // zählt der Plan in einem eigenen, älteren Eintrag aus dem Verlauf.
+      const ownLink = (STANDALONE && (store.lastP || store.meta.appStarted)) || (store.lastP && history.state && history.state.app);
+      if (STANDALONE) store.meta.appStarted = true;
       // Geräte-Link: Dessen Plan wird erst nach Bestätigung übernommen (adoptDevice)
-      let sel = deviceFromHash() ? null : await selFromQuery(q);
-      // Adresse ohne Auswahl (z. B. #/gruppe oder leer): zuletzt benutzten Plan zeigen
-      if (sel === null && store.lastP) sel = await decodeP(store.lastP);
-      if (DEMO && data) sel = await seedDemo(sel);
-      store.sel = sel || {};
+      const linked = deviceFromHash() || ownLink ? null : await selFromQuery(q);
+      if (DEMO && data) store.sel = (await seedDemo(linked || (store.lastP ? store.sel : null))) || {};
+      else if (linked) await takeLink(linked);
     } catch (e) {
-      store.sel = {};
       toast(L('Der Link ist beschädigt – Auswahl konnte nicht gelesen werden', 'The link is damaged – selection could not be read'), 'error');
     }
     // Geräte-Link (eigene Identität) oder Einladungslink? Schlüssel wandern in
@@ -4190,7 +4443,7 @@
     // Sonst mit Gruppenschlüssel automatisch alle Pläne holen.
     if (devJoined) runGroup('join', afterDevice);
     else if (joined) runGroup('join', () => afterJoin(joined));
-    else if (!DEMO && hasGroup() && navigator.onLine) runGroup('load', () => loadAll(true), true);
+    else if (!DEMO && hasSync() && navigator.onLine) runGroup('load', () => loadAll(true), true);
     // Erster Start als Web-App: einmal fragen, ob Gruppe/Plan aus dem Browser mitkommen soll
     if (!dev && !gk && !DEMO) setTimeout(appFirstRun, 1200);
   })();

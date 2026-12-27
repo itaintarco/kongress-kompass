@@ -7,7 +7,7 @@ const FILE = new URL('./data/schedule.js', import.meta.url);
 const app = readFileSync(new URL('./app.js', import.meta.url), 'utf8');
 
 // iCal genauso lesen wie die App: parseIcal steht nur dort
-const from = app.indexOf('  function parseIcal('), to = app.indexOf('  // Lädt die Events nach');
+const from = app.indexOf('  function parseIcal('), to = app.indexOf('  // Fahrplan vom CCC-Server. null');
 if (from < 0 || to < from) throw new Error('parseIcal nicht in app.js gefunden');
 const parseIcal = new Function(app.slice(from, to) + '; return parseIcal;')();
 
