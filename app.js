@@ -121,6 +121,9 @@
     };
   }
   let store = loadStore();
+  // Erst wahr, wenn der gespeicherte Plan gelesen ist. Vorher ist die Auswahl leer und
+  // darf weder gespeichert noch geteilt werden.
+  let ready = false;
   // Standard ist immer „wie das System“, solange niemand selbst gewählt hat
   if (!store.settings.themeChosen) store.settings.theme = 'system';
   // Große Daten (Fahrplan, Events ohne Raum) liegen in der Browser-Datenbank (IndexedDB).
@@ -174,9 +177,33 @@
   }
   const storeJson = () => JSON.stringify({ settings: store.settings, meta: store.meta, lastP: store.lastP });
   function writeStore() {
-    lsPut(STORE_KEY, storeJson());
+    seenStore = storeJson();
+    lsPut(STORE_KEY, seenStore);
     backupSoon();
   }
+  // Mehrere offene Tabs teilen sich den Speicher. Hat ein anderer Tab gespeichert, gilt
+  // dessen Stand, sonst würde dieser hier ihn beim nächsten Speichern überschreiben.
+  const lsGet = (k) => { try { return localStorage.getItem(k); } catch (e) { return null; } };
+  let seenStore = lsGet(STORE_KEY), seenGroups = null;
+  async function pullStore() {
+    if (!ready || resetting) return;
+    let changed = false;
+    const g = lsGet(GROUPS_KEY);
+    if (g !== null && g !== seenGroups) { seenGroups = g; gs = loadGroups(); await setMembers(); changed = true; }
+    const cur = lsGet(STORE_KEY);
+    if (cur !== null && cur !== seenStore) {
+      try {
+        const o = JSON.parse(cur), sel = typeof o.lastP === 'string' ? await decodeP(o.lastP) : null;
+        if (sel && lsGet(STORE_KEY) === cur) {   // sonst kam inzwischen noch etwas dazu
+          seenStore = cur;
+          Object.assign(store.meta, o.meta);
+          if (selKey(sel) !== selKey(store.sel)) { store.sel = sel; store.lastP = o.lastP; withDur(); syncUrl(); changed = true; }
+        }
+      } catch (e) { /* unlesbar: eigener Stand gilt */ }
+    }
+    if (changed && data) rerender();
+  }
+  window.addEventListener('storage', (ev) => { if (ev.key === STORE_KEY || ev.key === GROUPS_KEY) pullStore(); });
   // Zweite Kopie von Plan und Gruppen, falls der Browser localStorage leert
   const BACKUP_KEY = KEY_PREFIX + 'backup';
   let backupTimer = 0;
@@ -186,7 +213,7 @@
   }
   function backupNow() {
     clearTimeout(backupTimer);
-    if (resetting) return;
+    if (resetting || !ready) return;
     DB.set(BACKUP_KEY, { store: storeJson(), groups: JSON.stringify(gs), at: Date.now() });
   }
   async function restoreBackup() {
@@ -212,7 +239,7 @@
     store.meta.known = next;
   }
   function save() {
-    if (resetting) return;
+    if (resetting || !ready) return;
     store.lastP = encodeSel(store.sel);
     keepKnown();
     writeStore();
@@ -337,7 +364,7 @@
           if (packCache.key !== key) return;
           packCache.value = z.length < raw.length ? '2' + b64url(z) : '1' + key;
           syncUrl();
-          if (!resetting) { store.lastP = packCache.value; writeStore(); }
+          if (!resetting && ready) { store.lastP = packCache.value; writeStore(); }
           refreshLinks();
         }).catch(() => { packCache.value = '1' + key; });
       } else {
@@ -716,7 +743,7 @@
     retryTimer = setTimeout(() => { if (document.visibilityState === 'visible') refresh(false); else retryTimer = 0; }, wait);
   }
   async function refresh(manual) {
-    if (loading) return;
+    if (loading || !ready) return;
     if (!navigator.onLine && !manual) return;
     loading = true;
     lastTry = Date.now();
@@ -728,6 +755,7 @@
     const wantExtra = manual || extraFailed || Date.now() - extraAt > EXTRA_MS;
     const [feed, all] = await Promise.all([fetchSchedule(), wantExtra ? fetchExtra() : null]);
     if (resetting) return;
+    await pullStore();
     try {
       let next = raw, fresh = false;
       // Eine Kopie oder eine ältere Fassung ersetzt nie eine neuere
@@ -978,6 +1006,7 @@
   // Zurück/Vorwärts haben sie eine ältere Auswahl → die aktuelle bleibt.
   // Ein eingefügter fremder Link hat keinen state → nachfragen.
   window.addEventListener('hashchange', async () => {
+    if (!ready) return;   // der Start liest die Adresse selbst
     const prevView = route.view, prevDay = route.day;
     const q = location.hash.split('?')[1] || '';
     const ownEntry = history.state && history.state.app;
@@ -1608,6 +1637,46 @@
 
   // ---------------------------------------------------------------- Liste
   const listState = { q: '', day: '', prog: '', track: '', room: '', lang: '', mine: false, open: false };
+  // Beim Scrollen schrumpft der Listenkopf auf eine Zeile mit den aktiven Filtern. Ein
+  // Tipp darauf oder der Anfang der Liste klappt ihn wieder auf. Der untere Abstand
+  // gleicht die Höhe aus, sonst würde die Liste dabei springen.
+  let listCompact = false, headAnchor = 0, headMoved = false;
+  function listSummary() {
+    const d = data.days.find((x) => String(x.index) === listState.day);
+    const room = data.rooms.find((r) => r.name === listState.room);
+    return [listState.q.trim() && `„${listState.q.trim()}“`, d ? `${d.weekday} ${d.index}` : L('Alle Tage', 'All days'),
+      listState.prog === 'main' && L('Hauptprogramm', 'Main programme'), listState.prog === 'side' && L('Weiteres Programm', 'Everything else'),
+      listState.mine && L('Nur meine', 'Mine only'), listState.track, room && (room.label || room.name), listState.lang && listState.lang.toUpperCase()].filter(Boolean).join(' · ');
+  }
+  function setListHead(compact) {
+    listCompact = compact;
+    headAnchor = $('#main').scrollTop; headMoved = false;
+    const head = $('#list-head');
+    if (!head) return;
+    const [full, slim] = head.children;
+    if (compact && head.contains(document.activeElement)) document.activeElement.blur();
+    full.classList.remove('hidden'); slim.classList.add('hidden');
+    head.style.marginBottom = '';
+    if (compact) {
+      const h = head.offsetHeight;
+      slim.querySelector('[data-summary]').textContent = listSummary();
+      full.classList.add('hidden'); slim.classList.remove('hidden');
+      head.style.marginBottom = h - head.offsetHeight + 'px';
+    }
+    $('#view').style.setProperty('--list-head', head.offsetHeight + 'px');
+  }
+  // Nur eigenes Scrollen zählt, nicht der Sprung zur aktuellen Zeit
+  ['wheel', 'touchmove', 'pointerdown', 'keydown'].forEach((n) => $('#main').addEventListener(n, (ev) => {
+    if (!(ev.target.closest && ev.target.closest('#list-head'))) headMoved = true;
+  }, { passive: true }));
+  $('#main').addEventListener('scroll', () => {
+    if (route.view !== 'liste') return;
+    const y = $('#main').scrollTop;
+    if (y <= 8) { if (listCompact) setListHead(false); }
+    else if (!listCompact && headMoved && Math.abs(y - headAnchor) > 24) setListHead(true);
+  }, { passive: true });
+  window.addEventListener('resize', () => { if (listCompact && route.view === 'liste') setListHead(true); });
+
   function renderList() {
     // options: [Wert, Text] oder [Gruppenname, [[Wert, Text], …]]
     const sel = (key, label, all, options) => {
@@ -1638,7 +1707,8 @@
         `<span class="sm:hidden">${esc(d.weekday)} ${d.index}</span><span class="hidden sm:inline">${L('Tag', 'Day')} ${d.index} · ${esc(d.short)}</span>`)))
       .join('');
     $('#view').innerHTML = `
-      <div id="list-head" class="sticky top-0 z-30 border-b border-slate-200 bg-white/95 px-3 py-3 backdrop-blur sm:px-5 dark:border-ink-800 dark:bg-ink-950/95">
+      <div id="list-head" class="sticky top-0 z-30 border-b border-slate-200 bg-white/95 backdrop-blur dark:border-ink-800 dark:bg-ink-950/95">
+        <div class="px-3 py-3 sm:px-5">
         <h1 class="mb-3 hidden text-2xl font-bold lg:block">${L('Programm-Liste', 'Programme list')}</h1>
         <div class="flex gap-2">
           <div class="relative min-w-0 flex-1">
@@ -1661,10 +1731,20 @@
           ${sel('lang', L('Sprache', 'Language'), L('Alle', 'All'), langs.map((l) => [l, l.toUpperCase()]))}
         </div>
         ${anyFilter ? `<button type="button" data-action="list-reset" class="mt-2 text-xs font-medium text-orange-600 underline underline-offset-2 dark:text-orange-400">${L('Alle Filter zurücksetzen', 'Reset all filters')}</button>` : ''}
+        </div>
+        <div class="hidden">
+          <button type="button" data-action="list-expand" aria-expanded="false" title="${L('Suche und Filter anzeigen', 'Show search and filters')}" class="flex h-10 w-full items-center gap-2 px-3 text-left text-sm font-medium text-slate-700 sm:px-5 dark:text-slate-300">
+            ${icon('search', 'size-4 text-slate-400')}
+            <span data-summary class="min-w-0 flex-1 truncate"></span>
+            <span class="${nMore || listState.day || listState.prog || listState.mine || listState.q ? 'text-orange-600 dark:text-orange-400' : 'text-slate-400'}">${icon('filter', 'size-4')}</span>
+            <span class="text-slate-400">${icon('chevron', 'size-4')}</span>
+          </button>
+        </div>
       </div>
       <div id="list-results" class="pb-24 lg:pb-8"></div>`;
     headWatch.disconnect(); headWatch.observe($('#list-head'));
     renderListResults();
+    if (listCompact) setListHead(true);
   }
   function renderListResults() {
     const q = listState.q.trim().toLowerCase();
@@ -2787,6 +2867,7 @@
   //             solo: nur meine eigenen Geräte, keine Gruppe }]
   const newId = () => Array.from(crypto.getRandomValues(new Uint8Array(6)), (b) => b.toString(16).padStart(2, '0')).join('');
   let gs = loadGroups();
+  seenGroups = lsGet(GROUPS_KEY);
   let members = {}; // pk -> { name, created_at, sel, gid } (entpackt, ohne mich, aus allen Gruppen)
   function loadGroups() {
     const me = { name: '', base: 0, baseP: null, syncedKey: null };
@@ -2811,7 +2892,8 @@
   }
   function saveGroups() {
     if (resetting) return;
-    groupInUrl = !lsPut(GROUPS_KEY, JSON.stringify(gs)) && hasGroup();
+    seenGroups = JSON.stringify(gs);
+    groupInUrl = !lsPut(GROUPS_KEY, seenGroups) && hasGroup();
     try { localStorage.removeItem(OLD_GROUP_KEY); } catch (e) { /* gesperrt */ }
     backupSoon();
   }
@@ -2986,7 +3068,7 @@
   async function adoptDevice(dev) {
     if (dev.list.every((x) => gs.list.some((g) => g.skHex === x.g && g.meSk === x.me))) { save(); toast(L('Dieses Gerät ist schon verbunden', 'This device is already connected')); return false; }
     let master = null;
-    try { master = dev.p ? await decodeP(dev.p) : null; } catch (e) { master = null; }
+    try { master = dev.p !== null ? await decodeP(dev.p) : null; } catch (e) { master = null; }
     const here = Object.keys(store.sel).length;
     const there = master ? Object.keys(master).length : null;
     const ts = (k) => `${k} talk${k === 1 ? '' : 's'}`;
@@ -3002,22 +3084,27 @@
       ? L(`Du bist hier dann <b>${esc(dev.name || 'du')}</b> in ${nG === 1 ? 'deiner Gruppe' : `deinen ${nG} Gruppen`} und bearbeitest denselben Plan wie auf deinem anderen Gerät.`,
         `Here you will then be <b>${esc(dev.name || 'you')}</b> in your ${nG === 1 ? 'group' : `${nG} groups`} and edit the same plan as on your other device.`)
       : L('Danach bearbeitest du hier denselben Plan wie auf deinem anderen Gerät.', 'After that you edit the same plan here as on your other device.');
-    const how = more
+    const how = more && !there
+      ? L(`${more === 1 ? 'Dein Talk hier bleibt und kommt' : `Deine <b>${more} Talks</b> hier bleiben und kommen`} auch auf das andere Gerät. Dort ist noch nichts gewählt.`, `Your <b>${ts(more)}</b> here stay and are added to the other device too. Nothing is selected there yet.`)
+      : more
       ? L(`<b>${more} Talk${more === 1 ? '' : 's'}</b> hast du nur auf diesem Gerät gemerkt. Beim Zusammenführen bleiben sie und kommen auch auf das andere Gerät. Beim Ersetzen gilt nur der Plan vom anderen Gerät (${there} Talk${there === 1 ? '' : 's'}).`,
         `<b>${ts(more)}</b> exist only on this device. Merging keeps them and adds them to the other device too. Replacing uses only the plan from the other device (${ts(there)}).`)
       : what;
     const c = await askChoice(L('Dieses Gerät verbinden?', 'Connect this device?'), `${before}${who} ${how}`,
-      (more ? [{ id: 'merge', label: L('Zusammenführen', 'Merge'), primary: true }, { id: 'yes', label: L('Ersetzen', 'Replace') }]
+      (more && !there ? [{ id: 'merge', label: L('Verbinden', 'Connect'), primary: true }] : more ? [{ id: 'merge', label: L('Zusammenführen', 'Merge'), primary: true }, { id: 'yes', label: L('Ersetzen', 'Replace') }]
         : [{ id: 'yes', label: here ? L('Ersetzen und verbinden', 'Replace and connect') : L('Verbinden', 'Connect'), primary: true }]).concat([{ id: null, label: L('Abbrechen', 'Cancel') }]));
     if (!c) { save(); toast(L('Nicht verbunden – dein Plan hier bleibt unverändert', 'Not connected – your plan here stays unchanged')); return false; }
     if (master) { store.sel = master; withDur(); }
     // Ausgangsstand = Master aus dem Link. Nur was danach in einer Gruppe
     // gespeichert wurde (neuer als t), überschreibt ihn beim ersten Abgleich.
+    // Was dieses Gerät vorher selbst geteilt hat, steckt schon in local. Es darf den
+    // gerade gewählten Plan nicht als vermeintlich neuerer Stand verdrängen.
+    for (const g of gs.list) g.ignoreOwn = Math.max(g.ignoreOwn || 0, gs.me.base || 0, (g.lastSave && g.lastSave.created_at) || 0, ((g.members || {})[g.mePk] || {}).created_at || 0);
     gs.me = { name: dev.name || gs.me.name, base: master ? dev.t : 0, baseP: master ? encodeSel(store.sel) : null, syncedKey: selKey(store.sel) };
     if (c === 'merge') { store.sel = mergeSel(local, store.sel); withDur(); }   // zählt als Änderung hier und wird geteilt
     for (const x of dev.list) {
       const have = gs.list.find((g) => g.skHex === x.g);
-      if (have) Object.assign(have, { meSk: x.me, mePk: null, name: x.name, label: have.label || x.label, sharedKey: null, members: {} });
+      if (have) Object.assign(have, have.meSk === x.me ? null : { ignoreOwn: 0 }, { meSk: x.me, mePk: null, name: x.name, label: have.label || x.label, sharedKey: null, members: {} });
       else gs.list.push({ id: newId(), skHex: x.g, label: x.label, meSk: x.me, mePk: null, name: x.name, solo: x.solo, sharedKey: null, members: {} });
     }
     await setMembers();
@@ -3106,7 +3193,7 @@
     }
     return res;
   }
-  const newestOwn = (res) => res.reduce((best, x) => (x.own && (!best || x.own.created_at > best.created_at) ? x.own : best), null);
+  const newestOwn = (res) => res.reduce((best, x) => (x.own && x.own.created_at > (x.g.ignoreOwn || 0) && (!best || x.own.created_at > best.created_at) ? x.own : best), null);
 
   // Alle Pläne holen. Mein eigener Plan wird nur übernommen, wenn er in einer
   // Gruppe neuer ist (z. B. vom anderen Gerät) – nie fremde Pläne in meinen.
@@ -3142,7 +3229,7 @@
   const SYNC_MS = 60 * 1000;
   let syncing = false;
   async function groupSync() {
-    if (DEMO || !hasSync() || syncing || groupUi.busy || groupUi.saving || !navigator.onLine || document.visibilityState !== 'visible') return;
+    if (DEMO || !ready || !hasSync() || syncing || groupUi.busy || groupUi.saving || !navigator.onLine || document.visibilityState !== 'visible') return;
     if ($('#dialog-root').innerHTML) return;
     syncing = true;
     const before = {};
@@ -3203,7 +3290,7 @@
     }
     const key = selKey(store.sel);
     const p = encodeSel(store.sel);
-    const floor = Math.max(gs.me.base || 0, own ? own.created_at : 0);
+    const floor = Math.max(gs.me.base || 0, ...res.map((x) => (x.own ? x.own.created_at : 0)));
     const savedAt = new Date().toISOString();
     const todo = res.filter((x) => !x.err && x.g.meSk && x.g.name && (x.g.needsShare || x.g.sharedKey !== key || !x.own));
     const failed = [];
@@ -3240,11 +3327,12 @@
     const out = Object.assign({}, theirs);
     const codes = new Set([...Object.keys(base), ...Object.keys(mine)]);
     // nur was der Mensch einstellt (Komme/Gehe/Notiz/festgelegt/übersprungen), nicht abgeleitete Felder wie dur
-    const norm = (x) => x ? [x.a ?? null, x.l ?? null, x.note || '', !!x.pick, !!x.skip] : null;
-    const same = (a, b) => JSON.stringify(norm(a)) === JSON.stringify(norm(b));
+    // „bis zum Ende“ steht mal als null, mal als volle Dauer da
+    const norm = (x, c) => x ? [x.a || 0, x.l == null || x.l >= (x.dur ?? data?.byCode[c]?.dur ?? Infinity) ? null : x.l, x.note || '', !!x.pick, !!x.skip] : null;
+    const same = (a, b, c) => JSON.stringify(norm(a, c)) === JSON.stringify(norm(b, c));
     for (const c of codes) {
       const inBase = c in base, inMine = c in mine;
-      if (inMine && (!inBase || !same(base[c], mine[c]))) out[c] = mine[c];      // hier hinzugefügt/geändert
+      if (inMine && (!inBase || !same(base[c], mine[c], c))) out[c] = mine[c];      // hier hinzugefügt/geändert
       else if (inBase && !inMine) delete out[c];                                // hier entfernt
     }
     return out;
@@ -3260,7 +3348,7 @@
     autoTimer = setTimeout(() => autoSave(), 2500);
   }
   async function autoSave(fromSync) {
-    if (!sharing() || !groupDirty() || groupUi.saving) return;
+    if (!ready || !sharing() || !groupDirty() || groupUi.saving) return;
     if (!navigator.onLine) { paintSaveState(); return; }       // später, beim Online-Ereignis
     if (!fromSync && (syncing || groupUi.busy)) { autoTimer = setTimeout(() => autoSave(), 1500); return; }
     groupUi.saving = true; paintSaveState();
@@ -3864,6 +3952,7 @@
     ['start', 'star', 'Picking talks', `
       <p>In the <b>calendar</b> (all halls side by side) or the <b>list</b>, tap <b>＋</b> on a talk. An orange tick shows it is selected. Tap again to remove it.</p>
       <p>Calendar, list and <b>My schedule</b> start at the current time. Tap the menu item again to get back there.</p>
+      <p>While you scroll the list, search and filters shrink to one line. Tap that line to open them again.</p>
       <ul>
         <li>Switch the <b>day</b> at the top. Under <b>“Rooms”</b> you can hide halls. With a mouse, <b>click and drag</b> between talks to move the calendar in any direction. On the far right, <b>“No fixed room”</b> lists events whose location is still open or only described.</li>
         <li><b>“Highlight mine only”</b> greys out everything else.</li>
@@ -3949,6 +4038,7 @@
       ['start', 'star', 'Talks auswählen', `
         <p>Im <b>Kalender</b> (alle Säle nebeneinander) oder in der <b>Liste</b> tippst du bei einem Talk auf <b>＋</b>. Ein orangefarbener Haken zeigt: gewählt. Nochmal tippen entfernt ihn.</p>
         <p>Kalender, Liste und <b>Mein Fahrplan</b> starten bei der aktuellen Zeit. Nochmal auf den Menüpunkt tippen bringt dich dorthin zurück.</p>
+        <p>Beim Scrollen in der Liste schrumpfen Suche und Filter auf eine Zeile. Ein Tipp darauf klappt sie wieder auf.</p>
         <ul>
           <li>Oben wechselst du den <b>Tag</b>. Unter <b>„Räume“</b> blendest du Säle aus. Mit der Maus verschiebst du den Kalender bei <b>gedrückter Taste</b> zwischen den Talks in alle Richtungen. Ganz rechts unter <b>„Ohne festen Raum“</b> stehen Events, deren Ort noch offen oder nur beschrieben ist.</li>
           <li><b>„Nur meine hervorheben“</b> graut alles andere aus.</li>
@@ -4080,10 +4170,15 @@
       const row = nowRow();
       const head = view === 'liste' ? ($('#list-head')?.offsetHeight || 0) + (document.querySelector('#list-results h2')?.offsetHeight || 0) : 12;
       main.scrollTop = row ? Math.max(0, main.scrollTop + row.getBoundingClientRect().top - main.getBoundingClientRect().top - head) : 0;
+      headAnchor = main.scrollTop; headMoved = false;
     };
     const watch = new ResizeObserver(place);
     const events = ['wheel', 'touchstart', 'pointerdown', 'keydown'];
-    const timer = setTimeout(() => stop(), 3000);
+    // Solange Tailwind noch lädt, stimmen die Höhen nicht: dann weiter nachführen
+    const styled = () => getComputedStyle(main).overflowY === 'auto';
+    let timer = 0;
+    const later = () => { timer = setTimeout(() => { place(); if (stopJump !== stop) return; if (styled()) stop(); else later(); }, 3000); };
+    later();
     function stop() {
       clearTimeout(timer); watch.disconnect();
       events.forEach((n) => window.removeEventListener(n, stop, true));
@@ -4109,7 +4204,7 @@
     const main = $('#main');
     const keep = main.scrollTop;
     // Beim Wechsel der Ansicht startet alles rund um die Gruppe wieder zugeklappt
-    if (route.view !== foldView) { foldView = route.view; groupCardOpen = othersOpen = false; gpOpen.clear(); gpAll.clear(); }
+    if (route.view !== foldView) { foldView = route.view; listCompact = false; groupCardOpen = othersOpen = false; gpOpen.clear(); gpAll.clear(); }
     if (route.view === 'kalender') renderCalendar(opts);
     else if (route.view === 'live') renderLive();
     else if (route.view === 'liste') renderList();
@@ -4169,6 +4264,7 @@
       jumpToNow();
     },
     'list-mine': () => { listState.mine = !listState.mine; renderList(); jumpToNow(); },
+    'list-expand': () => setListHead(false),
     'list-filters': () => { listState.open = !listState.open; renderList(); },
     'list-reset': () => { Object.assign(listState, { q: '', day: '', prog: '', track: '', room: '', lang: '', mine: false }); renderList(); jumpToNow(); },
     'cal-rooms': () => { calRoomsOpen = !calRoomsOpen; render(); },
@@ -4327,6 +4423,7 @@
       if (groupDirty()) { clearTimeout(autoTimer); autoSave(); }
       return;
     }
+    pullStore();
     applyTheme(); render();
     // Nach einer längeren Pause sind die Verbindungen zu den Relays oft tot, ohne dass es auffällt
     if (Date.now() - hiddenAt > 30 * 1000 && !syncing && !groupUi.saving && !groupUi.busy && window.FahrplanGroup) window.FahrplanGroup.reconnect();
@@ -4410,10 +4507,12 @@
       if (!data.days.some((d) => d.index === route.day)) route.day = defaultDay();
     }
     // Auswahl aus der Adresse; ohne p= → zuletzt benutzter Plan
-    const q = location.hash.split('?')[1] || '';
+    // Gleich lesen: Sobald gespeichert wird, verschwinden die Schlüssel aus der Adresse
+    const q = location.hash.split('?')[1] || '', dev = deviceFromHash(), gk = groupFromHash();
     // Der gespeicherte Plan gilt. Ist er nicht lesbar, bleibt der Rohwert liegen
     try { store.sel = store.lastP ? await decodeP(store.lastP) : {}; }
     catch (e) { store.sel = {}; store.meta.badP = store.lastP; }
+    ready = true;
     try {
       // Das Symbol auf dem Home-Bildschirm öffnet immer den Link vom Tag des Anlegens, mit
       // dem Plan von damals. Er zählt nur beim allerersten Start der App. Genauso wenig
@@ -4421,7 +4520,7 @@
       const ownLink = (STANDALONE && (store.lastP || store.meta.appStarted)) || (store.lastP && history.state && history.state.app);
       if (STANDALONE) store.meta.appStarted = true;
       // Geräte-Link: Dessen Plan wird erst nach Bestätigung übernommen (adoptDevice)
-      const linked = deviceFromHash() || ownLink ? null : await selFromQuery(q);
+      const linked = dev || ownLink ? null : await selFromQuery(q);
       if (DEMO && data) store.sel = (await seedDemo(linked || (store.lastP ? store.sel : null))) || {};
       else if (linked) await takeLink(linked);
     } catch (e) {
@@ -4429,9 +4528,7 @@
     }
     // Geräte-Link (eigene Identität) oder Einladungslink? Schlüssel wandern in
     // localStorage und verschwinden aus der Adresse.
-    const dev = deviceFromHash();
     const devJoined = dev ? await adoptDevice(dev) : false;
-    const gk = groupFromHash();
     const joined = gk ? joinGroup(gk.sk, gk.label) : null;
     // Zuletzt bekannte Pläne der anderen (auch offline sichtbar)
     await setMembers();

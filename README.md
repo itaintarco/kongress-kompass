@@ -35,7 +35,7 @@ Group sync works on the demo too: **Group → Create group** creates your own en
 | Area | Scope |
 |---|---|
 | Calendar | Rooms as columns, days, room filter, “now” line, highlight own talks |
-| List | Starts at the current time; full-text search, filters day / main programme or everything else / category (tracks, plus workshops, meetups, podcasts, games … outside the main programme) / room / language / “only mine” |
+| List | Starts at the current time; search and filters shrink to one line while scrolling; full-text search, filters day / main programme or everything else / category (tracks, plus workshops, meetups, podcasts, games … outside the main programme) / room / language / “only mine” |
 | Live Schedule | View for on the go: the current and the next slot with all saved options, pick one (hides the alternatives) or skip, when to leave, switch between group members |
 | My schedule | Starts at the current time; talks per day, now / next, where the others are, breaks, room changes; save several talks for the same time, pick one later, keep the rest as alternatives |
 | Map | Vector map of the venue: tap a room for its location and what is on, estimated walking time between rooms, marks the room of your next talk |
@@ -217,7 +217,7 @@ Triggers: `visibilitychange` (at most every 2 min), `online`, 8 s after start, e
 
 ### Release
 
-1. In `index.html`, set `window.APP_VERSION` **and** all five `?v=` (`data/schedule.js`, `data/venue.js`, `data/categories.js`, `app.js`, `group.js`) to the same new number (currently `78`).
+1. In `index.html`, set `window.APP_VERSION` **and** all five `?v=` (`data/schedule.js`, `data/venue.js`, `data/categories.js`, `app.js`, `group.js`) to the same new number (currently `79`).
 2. GitHub Pages: push. Own web server: run `./build.sh` and upload the contents of `build/` (only the files the site needs; the script stops if the version numbers do not match).
 
 New file names → no stale browser or CDN cache; `sw.js?v=N` registers again.

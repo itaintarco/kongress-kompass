@@ -75,7 +75,7 @@ export async function fetchAll(groupSkHex) {
   const results = await settleSoon(RELAYS.map(async (url) => {
     await withTimeout(pool.ensureRelay(url, { connectionTimeout: CONNECT_MS }), CONNECT_MS + 500, EN() ? 'no connection' : 'keine Verbindung');
     return withTimeout(pool.querySync([url], { kinds: [KIND], '#d': [d] }, { maxWait: QUERY_MS }), QUERY_MS + 1000, EN() ? 'no answer' : 'keine Antwort');
-  }), 2);
+  }), 3);   // eine mehr als beim Speichern: So ist immer ein Relay mit dem neuesten Stand dabei
   const answered = results.filter((r) => r.status === 'fulfilled').length;
   if (!answered) throw new Error(EN() ? 'No relay reachable' : 'Kein Relay erreichbar');
   const newest = new Map();
