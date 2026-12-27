@@ -35,7 +35,7 @@ Group sync works on the demo too: **Group → Create group** creates your own en
 | Area | Scope |
 |---|---|
 | Calendar | Rooms as columns, days, room filter, “now” line, highlight own talks |
-| List | Starts at the current time; search and filters shrink to one line while scrolling; full-text search, filters day / main programme or everything else / category (tracks, plus workshops, meetups, podcasts, games … outside the main programme) / room / language / “only mine” |
+| List | Starts at the current time; search and filters shrink to one line while scrolling; full-text search, filters day / main programme or everything else / assembly / category (tracks, plus workshops, meetups, podcasts, games … outside the main programme) / room / language / “only mine” |
 | Live Schedule | View for on the go: the current and the next slot with all saved options, pick one (hides the alternatives) or skip, when to leave, switch between group members |
 | My schedule | Starts at the current time; talks per day, now / next, where the others are, breaks, room changes; save several talks for the same time, pick one later, keep the rest as alternatives |
 | Map | Vector map of the venue: tap a room for its location and what is on, estimated walking time between rooms, marks the room of your next talk |
@@ -93,6 +93,8 @@ data/schedule.js      Copy of the schedule (fallback)
 update-schedule.mjs   Refreshes that copy (Node, needs the network)
 data/venue.js         Halls, rooms and paths for the map and walking times
 data/categories.js    Hand-checked categories for events without a track
+data/event-info.js    Assembly, tags, language, links for events the feed lacks them for
+update-event-info.mjs Refreshes that file from the Hub pages (Node)
 data/demo.js          Made-up group for `?demo=1`
 manifest.webmanifest  PWA manifest
 icon.svg              App icon
@@ -123,7 +125,11 @@ Refresh the fallback:
 
 ```bash
 node update-schedule.mjs
+node update-event-info.mjs
 ```
+
+- **Assemblies:** each room in `schedule.json` names its assembly. For events without a fixed room or in the shared self-organized rooms, only the Hub page knows it, and browsers may not load that page from other sites. `update-event-info.mjs` collects assembly, tags, language and links into `data/event-info.js`. Events added later have none of this until the next run. Room and time are never taken from that file.
+- **Changes:** the device remembers time and room of every saved talk (`meta.seen` in `localStorage`, not in the link) and shows old → new until confirmed.
 
 ---
 
@@ -217,7 +223,7 @@ Triggers: `visibilitychange` (at most every 2 min), `online`, 8 s after start, e
 
 ### Release
 
-1. In `index.html`, set `window.APP_VERSION` **and** all five `?v=` (`data/schedule.js`, `data/venue.js`, `data/categories.js`, `app.js`, `group.js`) to the same new number (currently `79`).
+1. In `index.html`, set `window.APP_VERSION` **and** all six `?v=` (`data/schedule.js`, `data/venue.js`, `data/categories.js`, `data/event-info.js`, `app.js`, `group.js`) to the same new number (currently `80`).
 2. GitHub Pages: push. Own web server: run `./build.sh` and upload the contents of `build/` (only the files the site needs; the script stops if the version numbers do not match).
 
 New file names → no stale browser or CDN cache; `sw.js?v=N` registers again.

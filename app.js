@@ -242,6 +242,7 @@
     if (resetting || !ready) return;
     store.lastP = encodeSel(store.sel);
     keepKnown();
+    recordSeen();
     writeStore();
     syncUrl();
     scheduleAutoSave();
@@ -552,7 +553,7 @@
     return m ? Date.parse(`${m[1]}T${m[2]}Z`) : 0;
   };
   // Für den Speicher: Felder weglassen, die die App nicht benutzt
-  const UNUSED = new Set(['feedback_url', 'logo', 'attachments', 'do_not_stream']);
+  const UNUSED = new Set(['feedback_url', 'logo', 'do_not_stream']);
   const slim = (raw) => JSON.stringify(raw, (k, v) => (UNUSED.has(k) ? undefined : v));
 
   // iCal-Export lesen: nur die Felder, die wir brauchen
@@ -572,7 +573,7 @@
         guid: f.UID.toLowerCase(), title: unesc(f.SUMMARY || ''), start, end: end > start ? end : start,
         place: unesc(f.LOCATION || ''), url: /^https:\/\//.test(f.URL || '') ? f.URL : '',
         track: (f.CATEGORIES || '').split(',').map(unesc).filter((c) => c && c !== 'official' && c !== 'not recorded')[0] || '',
-        description: unesc(f.DESCRIPTION || '').replace(/^Full details: \S+\s*(Description:\s*)?/, ''),
+        description: unesc(f.DESCRIPTION || '').replace(/^[^\n:]{1,40}: https:\/\/events\.ccc\.de\/\S+\s*((Description|Beschreibung):\s*)?/, ''),
       });
     }
     return out;
@@ -597,12 +598,25 @@
     } catch (e) { return null; }
   }
 
+  // Zusatzinfos aus data/event-info.js: Assembly, Tags, Sprache, Links. Nie Raum oder Zeit.
+  const infoOf = (guid) => ((window.EVENT_INFO || {}).events || {})[shortOf(guid)] || {};
+  // Ausrichtende Gruppe (Assembly). Die Hub-Seite des Events geht vor, sonst zählt, wem der
+  // Raum gehört. „sos“ und die Räume der Orga sind für Selbstorganisiertes ohne eigene Assembly.
+  const SELF = { slug: 'sos', name: L('Selbst organisiert', 'Self-organized') };
+  function groupOf(info, room) {
+    const [slug, name] = info.a || (room && room.assembly ? [room.assembly.slug, room.assembly.name] : []);
+    if (!slug || slug === 'ccc') return null;
+    return slug === 'sos' || slug === 'orga' ? SELF : { slug, name: name || slug };
+  }
+  const infoLinks = (info) => (info.u || []).map(([title, url]) => ({ title, url }));
+  const safeLinks = (list) => (Array.isArray(list) ? list : []).filter((l) => l && /^https?:\/\//i.test(l.url || ''));
+
   function normalize(raw) {
     const c = raw.schedule.conference;
     const trackColor = {};
     (c.tracks || []).forEach((t) => { trackColor[t.name] = t.color; });
     const rooms = (c.rooms || []).map((r) => ({
-      name: r.name, slug: r.slug, type: r.type, capacity: r.capacity,
+      name: r.name, slug: r.slug, type: r.type, capacity: r.capacity, assembly: r.assembly || null,
       hall: ((EN ? r.description_en || r.description_de : r.description_de || r.description_en) || '').replace(/https?:\/\/\S+/g, '').trim(),   // manche Räume haben hier nur einen Link
     }));
     const roomByName = {};
@@ -627,20 +641,24 @@
           const [dh, dm] = String(e.duration || '0:0').split(':').map(Number);
           const dur = (dh || 0) * 60 + (dm || 0);
           const end = e.end ? Date.parse(e.end) : start + dur * MIN;
+          const info = infoOf(e.guid);
           events.push({
             guid: e.guid, code: e.code || String(e.id), id: e.id,
             title: e.title || L('Ohne Titel', 'Untitled'), subtitle: e.subtitle || '',
             start, end, dur: Math.round((end - start) / MIN),
             room: roomName, col: roomName, loose: false, open: false, day: d.index,
             track: e.track || '', color: trackColor[e.track] || '#94a3b8',
-            type: e.type || '', language: e.language || '',
+            type: e.type || '', language: e.language || info.l || '',
+            group: groupOf(info, roomByName[roomName]), tags: info.t || [],
+            interpretations: Array.isArray(e.interpretations) ? e.interpretations.filter((l) => typeof l === 'string') : [],
+            files: safeLinks(e.attachments),
             abstract: e.abstract || '', description: e.description || '',
             persons: (e.persons || []).map((p) => ({
               guid: p.guid || p.code || p.public_name || p.name,
               name: p.public_name || p.name || '',
               avatar: p.avatar || '', biography: p.biography || '', url: p.url || '',
             })),
-            url: e.url || '', origin: e.origin_url || '', links: e.links || [],
+            url: e.url || '', origin: e.origin_url || '', links: safeLinks(e.links && e.links.length ? e.links : infoLinks(info)),
             doNotRecord: !!e.do_not_record,
           });
         }
@@ -656,14 +674,16 @@
     for (const x of loose) {
       const open = !x.place || /^(t\.?\s?b\.?\s?[adc]\.?|\?+|-+)$/i.test(x.place);
       const day = days.find((d) => x.start < d.end) || days[days.length - 1];
+      const info = infoOf(x.guid);
       events.push({
         guid: x.guid, code: 'u' + shortOf(x.guid), id: null,
         title: x.title || L('Ohne Titel', 'Untitled'), subtitle: '',
         start: x.start, end: x.end, dur: Math.round((x.end - x.start) / MIN),
         room: open ? L('Ort noch offen', 'Location TBD') : x.place, col: LOOSE, loose: true, open, day: day.index,
         track: x.track, color: trackColor[x.track] || '#94a3b8',
-        type: '', language: '', abstract: '', description: x.description, persons: [],
-        url: x.url, origin: '', links: [], doNotRecord: false,
+        type: '', language: info.l || '', abstract: '', description: x.description, persons: [],
+        group: groupOf(info, null), tags: info.t || [], interpretations: [], files: [],
+        url: x.url, origin: '', links: safeLinks(infoLinks(info)), doNotRecord: false,
       });
     }
     const roomIndex = (n) => rooms.findIndex((r) => r.name === n);
@@ -751,6 +771,7 @@
     if (manual) renderStale();
     const hadData = !!data;
     let live = false, changed = false;
+    const before = new Set(changedKeys());
     // Beide Dateien unabhängig voneinander: Fällt eine aus, kommt die andere trotzdem an
     const wantExtra = manual || extraFailed || Date.now() - extraAt > EXTRA_MS;
     const [feed, all] = await Promise.all([fetchSchedule(), wantExtra ? fetchExtra() : null]);
@@ -784,7 +805,9 @@
     renderSidebar();
     renderStale();
     if (route.view === 'mein' && missing().length) render();
-    if (changed) toast(L('Fahrplan aktualisiert', 'Schedule updated'));
+    const moved = changedKeys().filter((k) => !before.has(k)).length;
+    if (moved) toast(moved === 1 ? L('Ein gemerkter Talk hat eine neue Zeit oder einen neuen Raum', 'A saved talk has a new time or room') : L(`${moved} gemerkte Talks haben neue Zeiten oder Räume`, `${moved} saved talks have new times or rooms`), 'warn');
+    else if (changed) toast(L('Fahrplan aktualisiert', 'Schedule updated'));
     else if (manual && live && extraFailed) toast(L('Events ohne festen Raum konnten nicht geladen werden', 'Events without a fixed room could not be loaded'), 'warn');
     else if (manual && live) toast(L('Fahrplan ist aktuell', 'Schedule is up to date'));
     else if (manual) toast(navigator.onLine ? L('Der CCC-Server antwortet gerade nicht', 'The CCC server is not responding right now') : L('Kein Netz – du siehst den zuletzt geladenen Fahrplan', 'No connection – showing the last loaded schedule'), 'warn');
@@ -922,14 +945,62 @@
     save();
     render();
   }
-  // Zeitänderungen lassen sich in der URL nicht merken – bleibt aus.
-  const changedInfo = () => null;
+  // Änderungen im Fahrplan: Pro gemerktem Event merkt sich dieses Gerät Beginn, Ende und
+  // Raum, wie du sie zuletzt gesehen hast (meta.seen, nicht im Link). Weicht der geladene
+  // Fahrplan ab, gibt es einen Hinweis, bis du ihn bestätigst.
+  const seenNow = (e) => ({ s: e.start, e: e.end, r: e.open ? '' : e.room });
+  function recordSeen() {
+    if (!data) return;
+    const old = store.meta.seen || {}, seen = {};
+    for (const c of Object.keys(store.sel)) {
+      const e = data.byCode[c], k = e ? shortOf(e.guid) : looseHex(c);
+      if (k && (old[k] || e)) seen[k] = old[k] || seenNow(e);
+    }
+    store.meta.seen = seen;
+    store.meta.seenAt = Math.max(store.meta.seenAt || 0, data.stamp || 0);
+  }
+  function changedInfo(e) {
+    const o = (store.meta.seen || {})[shortOf(e.guid)];
+    // Eine ältere Kopie als die zuletzt gesehene sagt nichts über Änderungen
+    if (!o || !store.sel[e.code] || data.stamp < (store.meta.seenAt || 0)) return null;
+    const out = [], n = seenNow(e);
+    if (o.s !== n.s || o.e !== n.e) {
+      const wd = (t) => fWeekdayShort.format(t).replace('.', '');
+      const day = wd(o.s) !== wd(n.s), span = (x) => `${day ? wd(x.s) + ' ' : ''}${hm(x.s)}–${endHm(x.s, x.e)}`;
+      out.push(`${span(o)} → ${span(n)}`);
+    }
+    const place = (x) => x.r || L('Ort noch offen', 'Location TBD');
+    if (o.r !== n.r) out.push(`${place(o)} → ${place(n)}`);
+    return out.join(' · ') || null;
+  }
+  const changedKeys = () => (data ? myEvents().filter(changedInfo).map((e) => e.guid + changedInfo(e)) : []);
+  function ackChanges(list) {
+    list.forEach((e) => { if (e) (store.meta.seen = store.meta.seen || {})[shortOf(e.guid)] = seenNow(e); });
+    save();
+    render();
+  }
+  function changedBox() {
+    const changed = myEvents().filter(changedInfo);
+    return changed.length ? `
+      <div role="status" class="mt-4 rounded-xl border border-sky-300 bg-sky-50 p-3 text-sm dark:border-sky-500/40 dark:bg-sky-500/10">
+        <div class="flex items-start gap-2">${icon('refresh', 'size-4 mt-0.5 text-sky-600')}
+          <div class="min-w-0 flex-1"><strong>${L('Im Fahrplan geändert:', 'Changed in the schedule:')}</strong>
+            <ul class="mt-1 list-disc pl-5">${changed.map((e) => `<li class="wrap-anywhere"><button type="button" data-open="${esc(e.guid)}" class="text-left underline underline-offset-2">${esc(e.title)}</button>: ${esc(changedInfo(e))}</li>`).join('')}</ul>
+          </div>
+          <button type="button" data-action="ack-changes" class="${btnSoft} shrink-0 py-1">${L('Verstanden', 'Got it')}</button>
+        </div>
+      </div>` : '';
+  }
   function snapshot(e, extra) {
     return Object.assign({ a: 0, l: e.dur, note: '', dur: e.dur }, extra || {});
   }
   // Für encodeSel: Dauer kennen, damit "ganzer Talk" kurz bleibt
   function withDur() {
-    Object.entries(store.sel).forEach(([c, s]) => { const e = data && data.byCode[c]; if (e) s.dur = e.dur; });
+    Object.entries(store.sel).forEach(([c, s]) => { const e = data && data.byCode[c]; if (!e) return;
+      // Dauer hat sich geändert: „bis zum Ende“ bleibt „bis zum Ende“
+      if (s.dur && s.l === s.dur) s.l = e.dur;
+      s.dur = e.dur;
+    });
   }
   function toggleSel(e) {
     if (!e) return;
@@ -1407,7 +1478,7 @@
     $('#view').innerHTML = `
       <div class="mx-auto max-w-xl space-y-3 px-3 py-3 sm:px-5 lg:py-6">
         <h1 class="sr-only">${L('Live-Fahrplan', 'Live Schedule')}</h1>
-        ${chips}${appWelcome()}
+        ${chips}${appWelcome()}${other ? '' : changedBox()}
         ${free ? `<p class="flex items-center gap-2 px-1 ${muted}">${icon('coffee', 'size-4 shrink-0')}${free}</p>` : ''}
         ${current.map((u) => slot(u, true)).join('')}${next ? slot(next, false) : ''}
         ${current.length || next ? '' : nothing}
@@ -1636,7 +1707,7 @@
   const progOf = (e) => (e.track ? 'main' : 'side');
 
   // ---------------------------------------------------------------- Liste
-  const listState = { q: '', day: '', prog: '', track: '', room: '', lang: '', mine: false, open: false };
+  const listState = { q: '', day: '', prog: '', track: '', group: '', room: '', lang: '', mine: false, open: false };
   // Beim Scrollen schrumpft der Listenkopf auf eine Zeile mit den aktiven Filtern. Ein
   // Tipp darauf oder der Anfang der Liste klappt ihn wieder auf. Der untere Abstand
   // gleicht die Höhe aus, sonst würde die Liste dabei springen.
@@ -1644,9 +1715,10 @@
   function listSummary() {
     const d = data.days.find((x) => String(x.index) === listState.day);
     const room = data.rooms.find((r) => r.name === listState.room);
+    const group = data.events.find((e) => e.group && e.group.slug === listState.group);
     return [listState.q.trim() && `„${listState.q.trim()}“`, d ? `${d.weekday} ${d.index}` : L('Alle Tage', 'All days'),
       listState.prog === 'main' && L('Hauptprogramm', 'Main programme'), listState.prog === 'side' && L('Weiteres Programm', 'Everything else'),
-      listState.mine && L('Nur meine', 'Mine only'), listState.track, room && (room.label || room.name), listState.lang && listState.lang.toUpperCase()].filter(Boolean).join(' · ');
+      listState.mine && L('Nur meine', 'Mine only'), listState.track, group && group.group.name, room && (room.label || room.name), listState.lang && listState.lang.toUpperCase()].filter(Boolean).join(' · ');
   }
   function setListHead(compact) {
     listCompact = compact;
@@ -1697,7 +1769,10 @@
     const categories = [['main', L('Hauptprogramm', 'Main programme'), trackNames], ['side', L('Außerhalb des Hauptprogramms', 'Outside the main programme'), otherNames]]
       .filter(([p, , names]) => names.length && (!listState.prog || p === listState.prog)).map(([, l, names]) => [l, names.map((n) => [n, n])]);
     const langs = [...new Set(data.events.flatMap((e) => e.language.split(',').map((s) => s.trim()).filter(Boolean)))].sort();
-    const nMore = ['track', 'room', 'lang'].filter((k) => listState[k]).length;
+    const byGroup = new Map();
+    data.events.forEach((e) => { if (e.group && (!listState.prog || progOf(e) === listState.prog)) byGroup.set(e.group.slug, { name: e.group.name, n: (byGroup.get(e.group.slug)?.n || 0) + 1 }); });
+    const groupOpts = [...byGroup].sort((a, b) => (b[0] === SELF.slug) - (a[0] === SELF.slug) || a[1].name.localeCompare(b[1].name, LANG, { sensitivity: 'base' })).map(([slug, g]) => [slug, `${g.name} (${g.n})`]);
+    const nMore = ['track', 'group', 'room', 'lang'].filter((k) => listState[k]).length;
     const anyFilter = nMore || listState.day || listState.prog || listState.mine || listState.q;
     const pill = (on, attrs, label) => `<button type="button" ${attrs} class="shrink-0 rounded-full border px-3 py-1.5 text-sm font-medium transition-colors ${on
       ? 'border-orange-500 bg-orange-500 text-white'
@@ -1725,8 +1800,9 @@
           ${pill(listState.prog === 'side', `data-action="list-prog" data-prog="side" aria-pressed="${listState.prog === 'side'}"`, L('Weiteres Programm', 'Everything else'))}
           ${pill(listState.mine, 'data-action="list-mine"', `${icon('star', 'size-3.5 inline -mt-0.5')} ${L('Nur meine', 'Mine only')}`)}
         </div>
-        <div class="${listState.open ? 'grid' : 'hidden'} mt-3 grid-cols-2 gap-2 sm:mt-2 sm:grid sm:grid-cols-3">
-          <div class="col-span-2 sm:col-span-1">${sel('track', L('Kategorie', 'Category'), L('Alle Kategorien', 'All categories'), categories)}</div>
+        <div class="${listState.open ? 'grid' : 'hidden'} mt-3 grid-cols-2 gap-2 sm:mt-2 sm:grid sm:grid-cols-4">
+          ${sel('track', L('Kategorie', 'Category'), L('Alle Kategorien', 'All categories'), categories)}
+          ${sel('group', 'Assembly', L('Alle Assemblies', 'All assemblies'), groupOpts)}
           ${sel('room', L('Raum', 'Room'), L('Alle Räume', 'All rooms'), data.rooms.filter((r) => data.events.some((e) => e.col === r.name)).map((r) => [r.name, r.label || r.name]))}
           ${sel('lang', L('Sprache', 'Language'), L('Alle', 'All'), langs.map((l) => [l, l.toUpperCase()]))}
         </div>
@@ -1746,6 +1822,15 @@
     renderListResults();
     if (listCompact) setListHead(true);
   }
+  // Aus den Details in die Liste, nur mit diesem einen Filter
+  function listOnly(filter) {
+    Object.assign(listState, { q: '', day: '', prog: '', track: '', group: '', room: '', lang: '', mine: false }, filter);
+    modalPushed = false;
+    if (route.view !== 'liste') { go({ view: 'liste', e: null }); return; }
+    location.hash = hashFor(Object.assign({}, route, { e: null }));
+    renderList();
+    jumpToNow();
+  }
   function renderListResults() {
     const q = listState.q.trim().toLowerCase();
     const terms = q ? q.split(/\s+/) : [];
@@ -1753,11 +1838,12 @@
       if (listState.day && String(e.day) !== listState.day) return false;
       if (listState.prog && progOf(e) !== listState.prog) return false;
       if (listState.track && categoryOf(e) !== listState.track) return false;
+      if (listState.group && (!e.group || e.group.slug !== listState.group)) return false;
       if (listState.room && e.col !== listState.room) return false;
       if (listState.lang && !e.language.split(',').map((s) => s.trim()).includes(listState.lang)) return false;
       if (listState.mine && !isSel(e.guid)) return false;
       if (terms.length) {
-        const hay = `${e.title} ${e.subtitle} ${speakersLine(e)} ${e.track} ${e.room} ${e.type} ${e.abstract}`.toLowerCase();
+        const hay = `${e.title} ${e.subtitle} ${speakersLine(e)} ${e.track} ${e.room} ${e.type} ${e.group ? e.group.name : ''} ${e.tags.join(' ')} ${e.abstract}`.toLowerCase();
         if (!terms.every((t) => hay.includes(t))) return false;
       }
       return true;
@@ -1795,6 +1881,7 @@
           <div class="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-500 dark:text-slate-400">
             <span class="inline-flex min-w-0 max-w-full items-center gap-1">${icon('pin', 'size-3.5 shrink-0')}<span class="min-w-0 wrap-anywhere">${esc(e.room)}</span></span>
             ${trackPill(e)}
+            ${e.group && e.group !== SELF ? `<span class="inline-flex min-w-0 max-w-full items-center gap-1">${icon('users', 'size-3.5 shrink-0')}<span class="min-w-0 wrap-anywhere">${esc(e.group.name)}</span></span>` : ''}
             ${e.language ? `<span>${langLabel(e.language)}</span>` : ''}
             ${e.type && e.type !== 'Talk' ? `<span class="rounded bg-slate-100 px-1.5 py-0.5 dark:bg-ink-800">${esc(e.type)}</span>` : ''}
             ${sel ? stateLabel(states[e.guid].st, 'text-xs') : ''}
@@ -2047,17 +2134,6 @@
         </div>
       </div>` : '';
 
-    const changed = list.filter((e) => changedInfo(e));
-    const changedBox = changed.length ? `
-      <div data-notice class="mt-4 rounded-xl border border-sky-300 bg-sky-50 p-3 text-sm dark:border-sky-500/40 dark:bg-sky-500/10">
-        <div class="flex items-start gap-2">${icon('refresh', 'size-4 mt-0.5 text-sky-600')}
-          <div class="flex-1"><strong>${L('Im Fahrplan geändert:', 'Changed in the schedule:')}</strong>
-            <ul class="mt-1 list-disc pl-5">${changed.map((e) => `<li><button type="button" data-open="${esc(e.guid)}" class="underline underline-offset-2">${esc(e.title)}</button> – ${esc(changedInfo(e))}</li>`).join('')}</ul>
-          </div>
-          <button type="button" data-action="ack-changes" class="${btnSoft} py-1">${L('Verstanden', 'Got it')}</button>
-        </div>
-      </div>` : '';
-
     $('#view').innerHTML = `
       <div class="mx-auto max-w-3xl px-3 py-4 pb-24 sm:px-5 lg:py-6 lg:pb-10">
         <div class="flex items-center gap-2">
@@ -2067,7 +2143,7 @@
         ${list.length ? `<div class="mt-3">${renderNowCard(false)}</div>` : ''}
         ${othersCard()}
         ${appWelcome()}
-        ${changedBox}${whichBox}${missBox}
+        ${changedBox()}${whichBox}${missBox}
         ${list.length ? daySections : empty}
       </div>`;
   }
@@ -2619,6 +2695,9 @@
     const s = store.sel[e.code] || {};
     const ch = changedInfo(e);
     const others = data.events.filter((o) => o.guid !== e.guid && o.start < e.end && e.start < o.end);
+    // Weitere Termine derselben Assembly: erst was noch kommt
+    const inGroup = e.group ? data.events.filter((o) => o.group && o.group.slug === e.group.slug) : [];
+    const more = e.group && e.group !== SELF ? inGroup.filter((o) => o.guid !== e.guid && o.end > now()).slice(0, 4) : [];
 
     root.innerHTML = `
       <div class="below-top fixed inset-0 z-[80] flex items-end justify-center sm:items-center sm:p-6" role="dialog" aria-modal="true" aria-label="${esc(e.title)}">
@@ -2639,6 +2718,7 @@
               ${trackPill(e)}
               ${e.language ? `<span class="text-slate-600 dark:text-slate-400">${L('Sprache', 'Language')}: ${langLabel(e.language)}</span>` : ''}
               ${e.type ? `<span class="text-slate-600 dark:text-slate-400">${esc(e.type)}</span>` : ''}
+              ${e.interpretations.length ? `<span class="text-slate-600 dark:text-slate-400">${L('Übersetzung', 'Interpretation')}: ${langLabel(e.interpretations.join(','))}</span>` : ''}
               ${e.doNotRecord ? `<span class="text-slate-600 dark:text-slate-400">${L('keine Aufzeichnung', 'not recorded')}</span>` : ''}
             </div>
 
@@ -2694,6 +2774,23 @@
             ${e.abstract ? `<div class="prose-lite mt-5 font-medium leading-relaxed">${md(e.abstract)}</div>` : ''}
             ${e.description ? `<div class="prose-lite mt-3 text-[15px] leading-relaxed text-slate-700 dark:text-slate-300">${md(e.description)}</div>` : ''}
 
+            ${e.tags.length ? `<div class="mt-5 flex flex-wrap gap-1.5">${e.tags.map((t) => `<button type="button" data-action="show-tag" data-tag="${esc(t)}" class="max-w-full rounded-full bg-slate-100 px-2.5 py-1 text-xs text-slate-700 wrap-anywhere hover:bg-slate-200 dark:bg-ink-800 dark:text-slate-300 dark:hover:bg-ink-700">#${esc(t)}</button>`).join('')}</div>` : ''}
+
+            ${e.group ? `
+            <div class="mt-5">
+              <h3 class="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">Assembly</h3>
+              <button type="button" data-action="show-group" data-group="${esc(e.group.slug)}" class="mt-1 inline-flex max-w-full items-center gap-1.5 text-left font-semibold underline underline-offset-2">${icon('users', 'size-4 shrink-0')}<span class="wrap-anywhere">${esc(e.group.name)}</span></button>
+              <span class="text-sm text-slate-500 dark:text-slate-400">${inGroup.length === 1 ? L('1 Event', '1 event') : `${inGroup.length} Events`}</span>
+              ${more.length ? `<div class="mt-2 space-y-1">${more.map((o) => `
+                <div class="flex items-center gap-2">
+                  <button type="button" data-open="${esc(o.guid)}" class="min-w-0 flex-1 rounded-lg px-2 py-1.5 text-left text-sm hover:bg-slate-100 dark:hover:bg-ink-850">
+                    <span class="block truncate font-medium">${esc(o.title)}</span>
+                    <span class="block truncate text-xs text-slate-500 dark:text-slate-400">${esc(data.days.find((d) => d.index === o.day)?.weekday || '')} ${hm(o.start)}–${endHm(o.start, o.end)} · ${esc(o.room)}</span>
+                  </button>
+                  ${toggleButton(o)}
+                </div>`).join('')}</div>` : ''}
+            </div>` : ''}
+
             ${others.length ? `
             <div class="mt-5">
               <h3 class="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">${L('Gleichzeitig läuft', 'At the same time')}</h3>
@@ -2711,6 +2808,7 @@
             <div class="mt-5 flex flex-wrap gap-2 pb-2">
               ${e.url ? `<a href="${esc(e.url)}" target="_blank" rel="noopener" class="${btnSoft}">${icon('external', 'size-4')}${L('Im Congress-Hub', 'In the Congress Hub')}</a>` : ''}
               ${e.origin ? `<a href="${esc(e.origin)}" target="_blank" rel="noopener" class="${btnSoft}">${icon('external', 'size-4')}${L('Einreichung', 'Submission')}</a>` : ''}
+              ${e.files.map((l) => `<a href="${esc(l.url)}" target="_blank" rel="noopener" class="${btnSoft} max-w-full">${icon('download', 'size-4 shrink-0')}<span class="truncate">${esc(l.title || L('Datei', 'File'))}</span></a>`).join('')}
               ${(e.links || []).map((l) => `<a href="${esc(l.url)}" target="_blank" rel="noopener" class="${btnSoft} max-w-full">${icon('external', 'size-4 shrink-0')}<span class="truncate">${esc(l.title || 'Link')}</span></a>`).join('')}
             </div>
           </div>
@@ -3956,6 +4054,7 @@
       <ul>
         <li>Switch the <b>day</b> at the top. Under <b>“Rooms”</b> you can hide halls. With a mouse, <b>click and drag</b> between talks to move the calendar in any direction. On the far right, <b>“No fixed room”</b> lists events whose location is still open or only described.</li>
         <li><b>“Highlight mine only”</b> greys out everything else.</li>
+        <li>The filter <b>“Assembly”</b> shows everything one group hosts. A talk’s details list more events of that group; tapping a <b>#tag</b> searches for it.</li>
         <li>In the list you can <b>search</b> by title, person or topic. After you close a talk’s details, it keeps a faint blue tint, so you can pick up where you were.</li>
         <li>You can save <b>several talks for the same time</b>. They stay marked as <b>“Option”</b> with a dashed outline until you pick one.</li>
       </ul>`],
@@ -4021,6 +4120,7 @@
       </ul>`],
     ['offline', 'monitor', 'Offline and as an app', `
       <p>After the first visit the page also works <b>without internet</b>, with the last loaded schedule. When the network is back, it updates itself.</p>
+      <p>If a saved talk gets a <b>new time or room</b>, the app shows the old and new values in the Live Schedule and in My schedule until you tap <b>Got it</b>.</p>
       <p>If the CCC server does not respond, a note at the top shows how old your schedule is. The app keeps trying on its own, or tap <b>Try again</b>. Saved talks stay saved, even if they are still missing from the loaded schedule.</p>
       <p>If the app only shows codes like <code>id123</code>, copy the list and enter it again under <b>Paste link</b>, also on another device.</p>
       <p>On a phone you can add it like an app via “Share → Add to Home Screen”.</p>
@@ -4042,6 +4142,7 @@
         <ul>
           <li>Oben wechselst du den <b>Tag</b>. Unter <b>„Räume“</b> blendest du Säle aus. Mit der Maus verschiebst du den Kalender bei <b>gedrückter Taste</b> zwischen den Talks in alle Richtungen. Ganz rechts unter <b>„Ohne festen Raum“</b> stehen Events, deren Ort noch offen oder nur beschrieben ist.</li>
           <li><b>„Nur meine hervorheben“</b> graut alles andere aus.</li>
+          <li>Der Filter <b>„Assembly“</b> zeigt alles, was eine Gruppe anbietet. In den Details eines Events stehen weitere Termine dieser Gruppe, ein Tipp auf ein <b>#Schlagwort</b> sucht danach.</li>
           <li>In der Liste kannst du nach Titel, Person oder Thema <b>suchen</b>. Schließt du die Details eines Talks, bleibt er ganz leicht blau hinterlegt. So findest du die Stelle wieder.</li>
           <li>Du kannst dir <b>mehrere Talks zur selben Zeit</b> merken. Sie sind gestrichelt umrandet und als <b>„Option“</b> markiert, bis du dich festlegst.</li>
         </ul>`],
@@ -4107,6 +4208,7 @@
         </ul>`],
       ['offline', 'monitor', 'Offline und als App', `
         <p>Nach dem ersten Öffnen funktioniert die Seite <b>auch ohne Internet</b>, mit dem zuletzt geladenen Fahrplan. Ist wieder Netz da, aktualisiert sie sich von selbst.</p>
+        <p>Bekommt ein gemerkter Talk eine <b>neue Zeit oder einen neuen Raum</b>, zeigt die App im Live-Fahrplan und in Mein Fahrplan alt und neu, bis du auf <b>Verstanden</b> tippst.</p>
         <p>Antwortet der CCC-Server nicht, steht oben, von wann dein Fahrplan ist. Die App versucht es von selbst weiter, oder du tippst auf <b>Erneut laden</b>. Gemerkte Talks bleiben gespeichert, auch wenn sie im geladenen Fahrplan noch fehlen.</p>
         <p>Zeigt die App nur Codes wie <code>id123</code> an, kannst du die Liste kopieren und unter <b>Link einfügen</b> wieder eingeben, auch auf einem anderen Gerät.</p>
         <p>Am Handy kannst du sie über „Teilen → Zum Home-Bildschirm“ wie eine App ablegen.</p>
@@ -4260,13 +4362,18 @@
       listState.prog = listState.prog === t.dataset.prog ? '' : t.dataset.prog;
       // Eine Kategorie aus dem anderen Teil des Programms ergäbe eine leere Liste
       if (listState.prog && !data.events.some((e) => progOf(e) === listState.prog && categoryOf(e) === listState.track)) listState.track = '';
+      if (listState.prog && !data.events.some((e) => progOf(e) === listState.prog && e.group && e.group.slug === listState.group)) listState.group = '';
       renderList();
       jumpToNow();
     },
+    'ack-changes': () => ackChanges(myEvents()),
+    'ack-one': () => ackChanges([data.byGuid[route.e]]),
+    'show-group': (t) => listOnly({ group: t.dataset.group }),
+    'show-tag': (t) => listOnly({ q: t.dataset.tag }),
     'list-mine': () => { listState.mine = !listState.mine; renderList(); jumpToNow(); },
     'list-expand': () => setListHead(false),
     'list-filters': () => { listState.open = !listState.open; renderList(); },
-    'list-reset': () => { Object.assign(listState, { q: '', day: '', prog: '', track: '', room: '', lang: '', mine: false }); renderList(); jumpToNow(); },
+    'list-reset': () => { Object.assign(listState, { q: '', day: '', prog: '', track: '', group: '', room: '', lang: '', mine: false }); renderList(); jumpToNow(); },
     'cal-rooms': () => { calRoomsOpen = !calRoomsOpen; render(); },
     'cal-rooms-all': () => { store.settings.hiddenRooms = []; save(); render(); },
     room: (t) => {

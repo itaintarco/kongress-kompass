@@ -22,6 +22,7 @@ const CORE = [
   `data/schedule.js?v=${V}`,
   `data/venue.js?v=${V}`,
   `data/categories.js?v=${V}`,
+  `data/event-info.js?v=${V}`,
   'manifest.webmanifest',
   'icon.svg',
 ];
