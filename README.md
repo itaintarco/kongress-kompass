@@ -46,6 +46,7 @@ Group sync works on the demo too: **Group → Create group** creates your own en
 | Multiple devices | Device link / QR code, three-way merge |
 | Offline | Service worker, iOS home-screen app, update banner |
 | Import | Hub favorites (`.ics`), Fahrplan app export (JSON), own JSON export; as a file or pasted text, parsed locally. Matched by GUID, else by numeric ID plus start or title |
+| Hub link | Paste the personal favorites iCal link under Import: the plan follows the Hub (one-way, while the page is open), the add button opens the talk in the Hub. The link stays in `localStorage` |
 | Export | JSON, `.ics` |
 | Appearance | System / light / dark / auto (dark in the evening) |
 | Language | English / German, switch at the bottom of the menu; *Auto* follows the browser language |

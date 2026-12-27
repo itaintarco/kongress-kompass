@@ -278,6 +278,7 @@
   }
   function save() {
     if (resetting || !ready) return;
+    if (store.meta.hubGone) store.meta.hubGone = store.meta.hubGone.filter((c) => !store.sel[c]);   // wieder im Plan
     store.lastP = encodeSel(store.sel);
     keepKnown();
     recordSeen();
@@ -854,6 +855,7 @@
     else if (manual && live && extraFailed) toast(L('Events ohne festen Raum konnten nicht geladen werden', 'Events without a fixed room could not be loaded'), 'warn');
     else if (manual && live) toast(L('Fahrplan ist aktuell', 'Schedule is up to date'));
     else if (manual) toast(navigator.onLine ? L('Der CCC-Server antwortet gerade nicht', 'The CCC server is not responding right now') : L('Kein Netz – du siehst den zuletzt geladenen Fahrplan', 'No connection – showing the last loaded schedule'), 'warn');
+    refreshHub();   // jetzt sind vielleicht Favoriten bekannt, die vorher noch fehlten
   }
   const dataStand = () => (loadFailed || !store.meta.fetchedAt ? data && data.stamp : store.meta.fetchedAt);
   // Hinweis über der Ansicht, solange der Fahrplan nicht neu geladen werden konnte
@@ -1047,6 +1049,14 @@
   }
   function toggleSel(e) {
     if (!e) return;
+    if (viaHub(e)) {
+      if (navigator.onLine) {
+        hubTriedAt = 0;   // beim Zurückkommen sofort neu laden
+        window.open(e.url, '_blank', 'noopener');
+        return;
+      }
+      toast(L('Offline: nur hier geändert, nicht im Hub', 'Offline: changed here only, not in the Hub'), 'warn');
+    }
     if (store.sel[e.code]) {
       delete store.sel[e.code];
       toast(L(`Entfernt: ${e.title}`, `Removed: ${e.title}`));
@@ -1113,7 +1123,7 @@
       ? await askChoice(L('Anderen Fahrplan öffnen?', 'Open another schedule?'), L(`Der Link enthält ${n} Talks. Deine aktuelle Auswahl ersetzen oder beide zusammenführen?`, `The link contains ${n} talks. Replace your current selection or merge both?`),
         [{ id: 'replace', label: L('Ersetzen', 'Replace'), primary: true }, { id: 'merge', label: L('Zusammenführen', 'Merge') }, { id: null, label: L('Behalten', 'Keep mine') }])
       : n ? 'replace' : null;
-    if (choice === 'replace') store.sel = other;
+    if (choice === 'replace') { store.sel = other; hubRecheck(); }
     else if (choice === 'merge') store.sel = mergeSel(store.sel, other);
   }
   // Einträge, die wir selbst angelegt haben, tragen history.state.app. Bei
@@ -1154,8 +1164,11 @@
   function toggleButton(e, size = 'sm') {
     const on = isSel(e.guid);
     const s = size === 'lg' ? 'size-10' : 'size-7';
+    const title = viaHub(e)
+      ? (on ? L('Im Hub aus den Favoriten entfernen', 'Unfavorite in the Hub') : L('Im Hub favorisieren', 'Favorite in the Hub'))
+      : (on ? L('Aus meinem Fahrplan entfernen', 'Remove from my schedule') : L('Zu meinem Fahrplan hinzufügen', 'Add to my schedule'));
     return `<button type="button" data-toggle="${esc(e.guid)}" aria-pressed="${on}"
-      title="${on ? L('Aus meinem Fahrplan entfernen', 'Remove from my schedule') : L('Zu meinem Fahrplan hinzufügen', 'Add to my schedule')}"
+      title="${title}"
       class="${s} no-print grid shrink-0 place-items-center rounded-full border transition-colors ${on
         ? 'border-orange-500 bg-orange-500 text-white hover:bg-orange-600'
         : 'border-slate-300 bg-white/80 text-slate-500 hover:border-orange-500 hover:text-orange-500 dark:border-ink-700 dark:bg-ink-900/80 dark:text-slate-400'}">
@@ -3021,9 +3034,124 @@
     go({ view: 'mein' });
     render();
   }
+  // ---- Hub-Favoriten laufend übernehmen ----
+  // Der persönliche iCal-Link bleibt auf diesem Gerät. Eigener Schlüssel, den nur
+  // Verbinden und Trennen schreiben: save() in einem zweiten Tab würde ihn sonst
+  // löschen oder zurückholen. meta.hubGuids merkt sich die zuletzt gesehenen Favoriten.
+  // Übernommen wird nur der Unterschied dazu, so bleiben von Hand geänderte Talks, wie sie sind.
+  const HUB_KEY = KEY_PREFIX + 'hub';
+  const hubUrl = () => { try { return localStorage.getItem(HUB_KEY) || ''; } catch (e) { return ''; } };
+  const hubGuids = () => (Array.isArray(store.meta.hubGuids) ? store.meta.hubGuids : []);
+  // Plan durch einen anderen Stand ersetzt: Favoriten, die darin fehlen, gelten wieder
+  // als neu und kommen beim nächsten Laden zurück.
+  function hubRecheck() { if (hubUrl()) store.meta.hubGuids = hubGuids().filter(isSel); }
+  // Sind Plan und Hub gleich, führt der Knopf in den Hub. Sonst gleicht er nur hier an.
+  function viaHub(e) {
+    return !DEMO && !!hubUrl() && !!e.url && hubGuids().includes(e.guid) === !!store.sel[e.code];
+  }
+  function cleanHubUrl(text) {
+    const u = String(text).trim().replace(/^webcal:/i, 'https:').replace(/([^:])\/{2,}/g, '$1/');
+    return /^https:\/\/api\.events\.ccc\.de\/congress\/2026\/ical\/events\/favorites\/[^\s?#]+$/.test(u) ? u : null;
+  }
+  async function fetchHub(url) {
+    const res = await fetch(url, { cache: 'no-store', signal: AbortSignal.timeout(LOAD_MS) });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const text = (await res.text()).trim();
+    if (!/^BEGIN:VCALENDAR/.test(text) || !/END:VCALENDAR$/.test(text)) throw new Error('Unbekanntes Format');
+    const items = parseIcal(text);
+    return { items, unreadable: (text.match(/^BEGIN:VEVENT\r?$/gm) || []).length - items.length };
+  }
+  function applyHub({ items, unreadable }) {
+    const known = hubGuids();
+    store.meta.hubAt = Date.now();
+    // Plötzlich ganz leer? Eher ein Fehler im Hub. Nichts entfernen.
+    if (!items.length && known.length) { save(); return { added: 0, removed: 0, waiting: 0 }; }
+    const { sel, unmatched } = matchFavorites(items.map((e) => ({ guid: e.guid, title: e.title, start: e.start, ref: e.url })));
+    const now = new Set(Object.keys(sel).map((c) => data.byCode[c].guid));
+    const listed = new Set(items.map((e) => e.guid));
+    let added = 0, removed = 0;
+    for (const c of Object.keys(sel)) {
+      if (known.includes(data.byCode[c].guid) || store.sel[c]) continue;
+      store.sel[c] = sel[c];
+      added++;
+    }
+    for (const g of known) {
+      if (now.has(g)) continue;
+      if (listed.has(g) || unreadable) { now.add(g); continue; }   // noch da, nur gerade nicht zuzuordnen
+      const e = data.byGuid[g], s = e && store.sel[e.code];
+      if (!e) { now.add(g); continue; }   // Fahrplan kennt ihn gerade nicht: später entfernen
+      // Eigene Notiz, Zeiten oder Entscheidung? Dann bleibt der Talk im Plan
+      if (!s || (s.note || '').trim() || s.pick || s.skip || win(e).partial) continue;
+      delete store.sel[e.code];
+      store.meta.hubGone = [...new Set([...(store.meta.hubGone || []), e.code])];
+      removed++;
+    }
+    const changed = JSON.stringify([...now].sort()) !== JSON.stringify([...known].sort());
+    store.meta.hubGuids = [...now];
+    save();
+    if (added || removed || changed) {
+      // Beim Tippen nicht neu zeichnen, sonst verliert das Feld den Fokus
+      if (document.activeElement && document.activeElement.matches('#view input, #modal-root textarea, #modal-root input')) document.addEventListener('focusout', () => setTimeout(render), { once: true });
+      else render();
+    }
+    return { added, removed, waiting: unmatched.length };
+  }
+  let hubBusy = false, hubAgain = false, hubTriedAt = 0;
+  async function refreshHub() {
+    const url = hubUrl();
+    if (DEMO || !ready || !url || !data || !navigator.onLine) return;
+    if (hubBusy) { hubAgain = true; return; }
+    hubBusy = true;
+    hubTriedAt = Date.now();
+    try {
+      const got = await fetchHub(url);
+      await pullStore();   // ein anderer Tab kann inzwischen gespeichert haben
+      if (hubUrl() === url && !resetting) {
+        const { added, removed } = applyHub(got);
+        if (added || removed) toast(L(`Aus dem Hub: ${added} neu, ${removed} entfernt`, `From the Hub: ${added} added, ${removed} removed`));
+      }
+    } catch (e) { /* Hub nicht erreichbar: Plan bleibt, nächster Versuch folgt */ }
+    hubBusy = false;
+    if (hubAgain) { hubAgain = false; refreshHub(); }
+  }
+  // Zurück auf der Seite, z. B. aus dem Hub
+  function hubOnReturn() {
+    if (document.visibilityState === 'visible' && Date.now() - hubTriedAt > 10 * 1000) refreshHub();
+  }
+  async function connectHub(text) {
+    const url = cleanHubUrl(text);
+    if (!url) { toast(L('Das ist kein Favoriten-Link aus dem Hub', 'This is not a favorites link from the Hub'), 'error'); return; }
+    if (DEMO) { toast(L('In der Demo nicht möglich', 'Not available in the demo'), 'warn'); return; }
+    toast(L('Lade Favoriten …', 'Loading favorites …'));
+    let got;
+    try { got = await fetchHub(url); } catch (e) {
+      toast(L('Der Link lässt sich nicht laden – nichts geändert', 'The link could not be loaded – nothing changed'), 'error');
+      return;
+    }
+    try { localStorage.setItem(HUB_KEY, url); } catch (e) {
+      toast(L('Der Link lässt sich auf diesem Gerät nicht speichern', 'The link cannot be stored on this device'), 'error');
+      return;
+    }
+    await pullStore();
+    store.meta.hubGuids = [];
+    const { added, waiting } = applyHub(got);
+    render();
+    toast(L(`Hub verbunden: ${added} Talks neu`, `Hub connected: ${added} talks added`)
+      + (waiting ? L(`, ${waiting} folgen, sobald der Fahrplan geladen ist`, `, ${waiting} follow once the schedule has loaded`) : ''));
+    go({ view: 'mein' });
+  }
+  function disconnectHub() {
+    try { localStorage.removeItem(HUB_KEY); } catch (e) { /* gesperrt */ }
+    delete store.meta.hubGuids;
+    delete store.meta.hubAt;
+    save();
+    render();
+    toast(L('Hub getrennt – dein Plan bleibt', 'Hub disconnected – your plan stays'));
+  }
   // Format am Inhalt erkennen, nicht an der Dateiendung
   async function importText(text, sourceLabel) {
     text = String(text || '').replace(/^\uFEFF/, '').trim();
+    if (/^(https?|webcal):\/\/\S+$/i.test(text)) return connectHub(text);
     if (/^BEGIN:VCALENDAR/i.test(text)) {
       const items = parseIcal(text);
       const total = (text.match(/^BEGIN:VEVENT\r?$/gm) || []).length;
@@ -3044,9 +3172,13 @@
     lastDialogValue = '';
     const c = await askChoice(L('Importieren', 'Import'), `
       ${L('Wähle eine Datei oder füge ihren Inhalt ein: Favoriten aus dem <b>Hub</b> (.ics), Export der <b>Fahrplan-App</b> (JSON) oder ein <b>JSON-Export</b> dieser Seite.', 'Choose a file or paste its content: favorites from the <b>Hub</b> (.ics), an export from the <b>Fahrplan app</b> (JSON) or a <b>JSON export</b> from this site.')}
-      <textarea data-dlg-input data-multiline rows="5" class="${inputCls} mt-3 font-mono text-xs" aria-label="${L('Inhalt einfügen', 'Paste content')}" placeholder="BEGIN:VCALENDAR …" autocomplete="off" autocapitalize="off" spellcheck="false"></textarea>`,
-    [{ id: 'file', label: L('Datei wählen', 'Choose file'), primary: true }, { id: 'text', label: L('Text importieren', 'Import text') }, { id: null, label: L('Abbrechen', 'Cancel') }]);
+      <p class="mt-2">${hubUrl()
+        ? L(`<b>Hub verbunden</b>${store.meta.hubAt ? `, zuletzt geladen ${hm(store.meta.hubAt)}` : ''}. Deine Favoriten kommen automatisch in deinen Plan.`, `<b>Hub connected</b>${store.meta.hubAt ? `, last loaded ${hm(store.meta.hubAt)}` : ''}. Your favorites are added to your plan automatically.`)
+        : L('Oder füge deinen <b>Favoriten-Link</b> (iCal) aus dem Hub ein: Dann folgt dein Plan deinen Favoriten.', 'Or paste your <b>favorites link</b> (iCal) from the Hub: your plan then follows your favorites.')}</p>
+      <textarea data-dlg-input data-multiline rows="5" class="${inputCls} mt-3 font-mono text-xs" aria-label="${L('Inhalt einfügen', 'Paste content')}" placeholder="https://api.events.ccc.de/…" autocomplete="off" autocapitalize="off" spellcheck="false"></textarea>`,
+    [{ id: 'file', label: L('Datei wählen', 'Choose file'), primary: true }, { id: 'text', label: L('Text oder Link übernehmen', 'Use text or link') }, ...(hubUrl() ? [{ id: 'hub-off', label: L('Hub trennen', 'Disconnect Hub') }] : []), { id: null, label: L('Abbrechen', 'Cancel') }]);
     if (c === 'file') { const inp = $('#import-file'); inp.value = ''; inp.click(); }
+    if (c === 'hub-off') disconnectHub();
     if (c === 'text') await importText(lastDialogValue, L('im Text', 'in the text'));
   }
   $('#import-file').addEventListener('change', async (ev) => {
@@ -3335,6 +3467,7 @@
     for (const g of gs.list) g.ignoreOwn = Math.max(g.ignoreOwn || 0, gs.me.base || 0, (g.lastSave && g.lastSave.created_at) || 0, ((g.members || {})[g.mePk] || {}).created_at || 0);
     gs.me = { name: dev.name || gs.me.name, base: master ? dev.t : 0, baseP: master ? encodeSel(store.sel) : null, syncedKey: selKey(store.sel) };
     if (c === 'merge') { store.sel = mergeSel(local, store.sel); withDur(); }   // zählt als Änderung hier und wird geteilt
+    if (master) hubRecheck();
     for (const x of dev.list) {
       const have = gs.list.find((g) => g.skHex === x.g);
       if (have) Object.assign(have, have.meSk === x.me ? null : { ignoreOwn: 0 }, { meSk: x.me, mePk: null, name: x.name, label: have.label || x.label, sharedKey: null, members: {} });
@@ -3349,6 +3482,7 @@
     for (const g of gs.list) if (g.meSk && !g.mePk) g.mePk = await G.keyFromSecret(g.meSk);
     saveGroups();
     await loadAll(true);
+    hubRecheck(); save(); refreshHub();   // der geteilte Plan kann ohne die Favoriten sein
     for (const g of gs.list) {
       const own = g.members && g.members[g.mePk];
       if (!g.name && own && own.name) g.name = own.name;
@@ -3566,7 +3700,11 @@
     for (const c of codes) {
       const inBase = c in base, inMine = c in mine;
       if (inMine && (!inBase || !same(base[c], mine[c], c))) out[c] = mine[c];      // hier hinzugefügt/geändert
-      else if (inBase && !inMine) delete out[c];                                // hier entfernt
+      else if (inBase && !inMine) {                                             // hier entfernt
+        // Vom Hub-Abgleich entfernt, aber auf dem anderen Gerät inzwischen bearbeitet: behalten
+        if ((store.meta.hubGone || []).includes(c) && c in theirs && !same(base[c], theirs[c], c)) continue;
+        delete out[c];
+      }
     }
     return out;
   }
@@ -4253,6 +4391,7 @@
       <ul>
         <li><b>Export as JSON</b> saves your plan as a file, <b>Import</b> loads it again, replacing or merging.</li>
         <li><b>Import</b> also reads your favorites from the <b>Hub</b> (.ics file) and the <b>Fahrplan app</b> (JSON export), as a file or pasted text. You see a preview first. Merging only adds missing talks. The file is read on your device and not uploaded; the resulting plan syncs with your group as usual.</li>
+        <li><b>Connect the Hub:</b> paste your favorites link (iCal) from the Hub under <b>Import</b>. Your plan then follows your favorites while this page is open, and the round button opens the talk in the Hub so you can favorite it there. If plan and Hub differ, the button only changes your plan here. Talks with your own note, times or decision stay when you unfavorite them. The link is stored only on this device; anyone who has it can read your favorites.</li>
         <li><b>To calendar (.ics)</b> puts your talks into your phone or computer calendar, with your arrive/leave times. Alternatives are left out; open options are marked as tentative.</li>
         <li><b>Remove all talks</b> empties your plan; group and settings stay. All of this is in the menu under <b>Advanced</b>.</li>
         <li><b>Reset device</b> (menu, under “Advanced”) deletes everything <b>on this device</b>: selection, group, name, settings. Type “reset” to confirm. Your other devices and the group stay unchanged.</li>
@@ -4342,6 +4481,7 @@
         <ul>
           <li><b>Export als JSON</b> speichert deinen Plan als Datei, <b>Import</b> lädt ihn wieder, als Ersatz oder zusammengeführt.</li>
           <li><b>Import</b> liest auch deine Favoriten aus dem <b>Hub</b> (.ics-Datei) und der <b>Fahrplan-App</b> (JSON-Export), als Datei oder eingefügten Text. Vorher siehst du eine Vorschau. Zusammenführen ergänzt nur fehlende Talks. Die Datei wird auf deinem Gerät gelesen und nicht hochgeladen, der fertige Plan wird wie gewohnt mit deiner Gruppe abgeglichen.</li>
+          <li><b>Hub verbinden:</b> Füge unter <b>Import</b> deinen Favoriten-Link (iCal) aus dem Hub ein. Dein Plan folgt dann deinen Favoriten, solange die Seite offen ist, und der runde Knopf öffnet den Talk im Hub, damit du ihn dort favorisierst. Unterscheiden sich Plan und Hub, ändert der Knopf nur deinen Plan hier. Talks mit eigener Notiz, Zeit oder Entscheidung bleiben, wenn du sie im Hub entfernst. Der Link liegt nur auf diesem Gerät. Wer ihn hat, kann deine Favoriten lesen.</li>
           <li><b>In Kalender (.ics)</b> legt deine Talks in deinen Handy- oder Computer-Kalender, mit deinen Komme/Gehe-Zeiten. Alternativen fehlen darin, offene Optionen sind als vorläufig markiert.</li>
           <li><b>Alle Talks entfernen</b> leert deinen Plan, Gruppe und Einstellungen bleiben. Du findest alles im Menü unter <b>Erweitert</b>.</li>
           <li><b>Gerät zurücksetzen</b> (Menü, unter „Erweitert“) löscht alles <b>auf diesem Gerät</b>: Auswahl, Gruppe, Name, Einstellungen. Zum Bestätigen „reset“ eingeben. Deine anderen Geräte und die Gruppe bleiben unverändert.</li>
@@ -4681,7 +4821,10 @@
     if (Date.now() - hiddenAt > 30 * 1000 && !syncing && !groupUi.saving && !groupUi.busy && window.FahrplanGroup) window.FahrplanGroup.reconnect();
     syncSoon(groupDirty() ? 0 : 15 * 1000);
     if (Date.now() - lastTry > REOPEN_MS || ((loadFailed || extraFailed) && !retryTimer)) refresh(false);
+    hubOnReturn();
   });
+  window.addEventListener('focus', hubOnReturn);
+  setInterval(() => { if (document.visibilityState === 'visible') refreshHub(); }, 5 * 60 * 1000);
 
   // ---------------------------------------------------------------- Neue Version?
   // Die App läuft oft lange im Hintergrund (iPhone-Web-App). Beim Zurückholen und
@@ -4770,7 +4913,7 @@
     const ownEntry = history.state && history.state.app;
     // Der gespeicherte Plan gilt. Ist er nicht lesbar, bleibt der Rohwert liegen
     try { store.sel = store.lastP ? await decodeP(store.lastP) : {}; }
-    catch (e) { store.sel = {}; store.meta.badP = store.lastP; }
+    catch (e) { store.sel = {}; store.meta.badP = store.lastP; hubRecheck(); }
     ready = true;
     await pullStore();   // falls ein anderer Tab während des Starts gespeichert hat
     try {
@@ -4795,6 +4938,7 @@
     withDur();
     save();
     render({ scroll: true });
+    refreshHub();
     refresh(false);
     // Neu beigetreten: Name festlegen und eigenen Plan teilen.
     // Sonst mit Gruppenschlüssel automatisch alle Pläne holen.
