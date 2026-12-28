@@ -42,7 +42,7 @@ Group sync works on the demo too: **Group → Create group** creates your own en
 | Statistics | Minutes per category, day, room and language, walking time, talk buddies (group members with the most shared talks) |
 | Times | Arrive / leave per talk, notes |
 | Plan link | Selection compressed into the URL fragment (`p=`) |
-| Groups | Several groups at once, one plan per person, combined plan per group or for all, person filter, “only shared talks”, status per group |
+| Groups | Several groups at once, one plan per person, combined plan per group or for all, person filter, “only shared talks”, day selector, hide past talks, status per group |
 | Multiple devices | Device link / QR code, three-way merge |
 | Offline | Service worker, iOS home-screen app, update banner |
 | Import | Hub favorites (`.ics`), Fahrplan app export (JSON), own JSON export; as a file or pasted text, parsed locally. Matched by GUID, else by numeric ID plus start or title |

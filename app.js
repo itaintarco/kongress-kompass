@@ -1174,6 +1174,15 @@
         : 'border-slate-300 bg-white/80 text-slate-500 hover:border-orange-500 hover:text-orange-500 dark:border-ink-700 dark:bg-ink-900/80 dark:text-slate-400'}">
       ${icon(on ? 'check' : 'plus', size === 'lg' ? 'size-5' : 'size-4')}</button>`;
   }
+  // Runder Filter-Knopf (Programm-Liste und Gesamtplan)
+  const pill = (on, attrs, label) => `<button type="button" ${attrs} class="shrink-0 rounded-full border px-3 py-1.5 text-sm font-medium transition-colors ${on
+    ? 'border-orange-500 bg-orange-500 text-white'
+    : 'border-slate-200 text-slate-700 hover:border-slate-300 dark:border-ink-700 dark:text-slate-300'}">${label}</button>`;
+  // „Alle Tage“ und ein Knopf je Tag. current: '' oder der Tag als Text
+  const dayPills = (action, current) => [pill(!current, `data-action="${action}" data-day=""`, L('Alle Tage', 'All days'))]
+    .concat(data.days.map((d) => pill(current === String(d.index), `data-action="${action}" data-day="${d.index}"`,
+      `<span class="sm:hidden">${esc(d.weekday)} ${d.index}</span><span class="hidden sm:inline">${L('Tag', 'Day')} ${d.index} · ${esc(d.short)}</span>`)))
+    .join('');
   // Schildchen am Talk: offen, festgelegt oder Alternative
   function stateLabel(st, cls = 'text-[11px]') {
     const [ic, text, color] = {
@@ -1831,13 +1840,6 @@
     const groupOpts = [...byGroup].sort((a, b) => (b[0] === SELF.slug) - (a[0] === SELF.slug) || a[1].name.localeCompare(b[1].name, LANG, { sensitivity: 'base' })).map(([slug, g]) => [slug, `${g.name} (${g.n})`]);
     const nMore = ['track', 'group', 'room', 'lang'].filter((k) => listState[k]).length;
     const anyFilter = nMore || listState.day || listState.prog || listState.mine || listState.q;
-    const pill = (on, attrs, label) => `<button type="button" ${attrs} class="shrink-0 rounded-full border px-3 py-1.5 text-sm font-medium transition-colors ${on
-      ? 'border-orange-500 bg-orange-500 text-white'
-      : 'border-slate-200 text-slate-700 hover:border-slate-300 dark:border-ink-700 dark:text-slate-300'}">${label}</button>`;
-    const dayPills = [pill(!listState.day, 'data-action="list-day" data-day=""', L('Alle Tage', 'All days'))]
-      .concat(data.days.map((d) => pill(listState.day === String(d.index), `data-action="list-day" data-day="${d.index}"`,
-        `<span class="sm:hidden">${esc(d.weekday)} ${d.index}</span><span class="hidden sm:inline">${L('Tag', 'Day')} ${d.index} · ${esc(d.short)}</span>`)))
-      .join('');
     $('#view').innerHTML = `
       <div id="list-head" class="sticky top-0 z-30 border-b border-slate-200 bg-white/95 backdrop-blur dark:border-ink-800 dark:bg-ink-950/95">
         <div class="px-3 py-3 sm:px-5">
@@ -1852,7 +1854,7 @@
           </button>
         </div>
         <div class="mt-2 flex flex-wrap gap-1.5">
-          ${dayPills}
+          ${dayPills('list-day', listState.day)}
           ${pill(listState.prog === 'main', `data-action="list-prog" data-prog="main" aria-pressed="${listState.prog === 'main'}"`, L('Hauptprogramm', 'Main programme'))}
           ${pill(listState.prog === 'side', `data-action="list-prog" data-prog="side" aria-pressed="${listState.prog === 'side'}"`, L('Weiteres Programm', 'Everything else'))}
           ${pill(listState.mine, 'data-action="list-mine"', `${icon('star', 'size-3.5 inline -mt-0.5')} ${L('Nur meine', 'Mine only')}`)}
@@ -4059,6 +4061,7 @@
   // ---------------------------------------------------------------- Gesamtplan
   const gpOpen = new Set();   // aufgeklappte Personen in „Wer ist wo“
   const gpAll = new Set();    // … davon mit allen weiteren Talks statt nur zwei
+  let gpDay = '';             // Tag im Gesamtplan: '' = alle. Nur bis zum Neuladen
   let gpScope = 'all';        // welche Gruppe im Gesamtplan: 'all' oder die id einer Gruppe
   const personEvents = (p) => Object.keys(p.sel).map((c) => data.byCode[c]).filter(Boolean)
     .map((e) => ({ e, w: winOf(e, p.sel[e.code]), st: statesOf(p.sel)[e.guid].st })).sort((a, b) => a.w.from - b.w.from);
@@ -4161,6 +4164,15 @@
     const all = [...codes].map((c) => data.byCode[c]).filter(Boolean)
       .filter((e) => !commonOnly || shown.every((p) => p.sel[e.code]))
       .sort((a, b) => a.start - b.start);
+    // Filter ganz oben. Gelten nur für die Talk-Liste, nicht für „Wer ist wo“
+    const hidePast = !!store.settings.gpHidePast;
+    if (gpDay && !data.days.some((d) => String(d.index) === gpDay)) gpDay = '';
+    const visible = all.filter((e) => !(hidePast && e.end <= t) && (!gpDay || String(e.day) === gpDay));
+    const topBar = `
+      <div class="no-print mt-3 flex flex-wrap gap-1.5">
+        ${dayPills('gp-day', gpDay)}
+        ${pill(hidePast, `data-action="gp-past" aria-pressed="${hidePast}"`, L('Vergangene ausblenden', 'Hide past'))}
+      </div>`;
     const filterBar = `
       <div class="no-print mt-4 flex flex-wrap items-center gap-1.5">
         <span class="mr-1 text-xs font-medium text-slate-500 dark:text-slate-400">${icon('filter', 'size-3.5 inline')} ${L('Personen', 'People')}:</span>
@@ -4177,7 +4189,7 @@
           <input type="checkbox" data-action="gp-common" ${store.settings.gpCommon ? 'checked' : ''} ${shown.length < 2 ? 'disabled' : ''} class="size-3.5 accent-violet-500"> ${L('Nur gemeinsame Talks', 'Shared talks only')}</label>` : ''}
       </div>`;
     const days = data.days.map((d) => {
-      const items = all.filter((e) => e.day === d.index);
+      const items = visible.filter((e) => e.day === d.index);
       if (!items.length) return '';
       return `
         <section class="mt-6">
@@ -4218,13 +4230,14 @@
               class="inline-flex shrink-0 items-center gap-1.5 rounded-md px-3 py-1.5 text-sm font-medium transition-colors ${on ? 'bg-white text-slate-900 shadow-sm dark:bg-ink-700 dark:text-white' : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'}">${x.g ? groupDot(x.g) : ''}${esc(x.label)}</button>`;
           }).join('')}
         </div>` : ''}
+        ${topBar}
         ${renderGroupCard(true)}
         ${filterBar}
         <div class="mt-2 rounded-xl border border-slate-200 bg-white px-3 dark:border-ink-800 dark:bg-ink-900">
           <ul class="divide-y divide-slate-100 dark:divide-ink-850">${where || `<li class="py-3 text-sm text-slate-500">${L('Niemand ausgewählt – tippe oben auf einen Namen.', 'Nobody selected – tap a name above.')}</li>`}</ul>
         </div>
         ${people.length < 2 ? `<p class="mt-4 text-sm text-slate-500 dark:text-slate-400">${scopeG || gpScope !== 'all' ? L('Noch niemand sonst in dieser Gruppe. Lade jemanden ein – sobald die Person ihren Plan teilt, erscheint sie hier.', 'Nobody else in this group yet. Invite someone – once they share their plan, they show up here.') : L('Noch niemand sonst in deinen Gruppen. Lade jemanden ein – sobald die Person ihren Plan teilt, erscheint sie hier.', 'Nobody else in your groups yet. Invite someone – once they share their plan, they show up here.')}</p>` : ''}
-        ${days || `<p class="mt-6 text-center text-slate-500">${commonOnly ? L('Keine Talks, die alle Ausgewählten gemeinsam besuchen.', 'No talks that everyone selected attends together.') : shown.length ? L('Noch keine Talks geplant.', 'No talks planned yet.') : L('Niemand ausgewählt.', 'Nobody selected.')}</p>`}
+        ${days || `<p class="mt-6 text-center text-slate-500">${all.length ? L('Keine Talks für diese Filter.', 'No talks match these filters.') : commonOnly ? L('Keine Talks, die alle Ausgewählten gemeinsam besuchen.', 'No talks that everyone selected attends together.') : shown.length ? L('Noch keine Talks geplant.', 'No talks planned yet.') : L('Niemand ausgewählt.', 'Nobody selected.')}</p>`}
       </div>`;
   }
 
@@ -4368,7 +4381,7 @@
         <li>Your plan is <b>shared automatically</b> a few seconds after each change. A quiet “shared 11:42” shows at the top.</li>
         <li>The others’ plans arrive <b>every minute on their own</b> while the page is open. When someone changes something, a short notice appears.</li>
         <li>Each person can change <b>only their own plan</b>, so there are no conflicts.</li>
-        <li>The <b>group plan</b> shows who is where right now and who attends which talks. Tap people to <b>show or hide</b> them, and “Shared talks only” shows where you are together. <b>“maybe”</b> means the person has saved the talk but not settled on it.</li>
+        <li>The <b>group plan</b> shows who is where right now and who attends which talks. Tap people to <b>show or hide</b> them, and “Shared talks only” shows where you are together. At the top you choose a <b>day</b>, and <b>Hide past</b> leaves out talks that are over. <b>“maybe”</b> means the person has saved the talk but not settled on it.</li>
         <li><b>“Where are the others?”</b> in My schedule unfolds the same at a glance: who is where now and what is next. Tap a person for more talks.</li>
         <li>In the calendar and the list, the others’ <b>initials</b> appear right on the talk.</li>
         <li>Plans travel <b>encrypted</b> via public Nostr relays. Anyone with the invite link can read all plans of the group, so only share it with people you trust.</li>
@@ -4458,7 +4471,7 @@
           <li>Dein Plan wird <b>automatisch geteilt</b>, ein paar Sekunden nach jeder Änderung. Oben steht dann leise „geteilt 11:42“.</li>
           <li>Die Pläne der anderen kommen <b>jede Minute von selbst</b>, solange die Seite offen ist. Ändert jemand etwas, erscheint ein kurzer Hinweis.</li>
           <li>Jede Person kann <b>nur ihren eigenen Plan</b> ändern. Konflikte gibt es deshalb nicht.</li>
-          <li>Im <b>Gesamtplan</b> siehst du, wer gerade wo ist und wer welche Talks besucht. Personen lassen sich per Tippen <b>ein- und ausblenden</b>, und „Nur gemeinsame Talks“ zeigt, wo ihr zusammen seid. <b>„vielleicht“</b> heißt: gemerkt, aber nicht festgelegt.</li>
+          <li>Im <b>Gesamtplan</b> siehst du, wer gerade wo ist und wer welche Talks besucht. Personen lassen sich per Tippen <b>ein- und ausblenden</b>, und „Nur gemeinsame Talks“ zeigt, wo ihr zusammen seid. Ganz oben wählst du einen <b>Tag</b>, und <b>Vergangene ausblenden</b> lässt Talks weg, die vorbei sind. <b>„vielleicht“</b> heißt: gemerkt, aber nicht festgelegt.</li>
           <li><b>„Wo sind die anderen?“</b> in „Mein Fahrplan“ klappt dasselbe auf: wer gerade wo ist und was als Nächstes kommt. Person antippen zeigt weitere Talks.</li>
           <li>Im Kalender und in der Liste stehen die <b>Kürzel</b> der anderen direkt am Talk.</li>
           <li>Die Pläne laufen <b>verschlüsselt</b> über öffentliche Nostr-Relays. Wer den Einladungslink hat, kann alle Pläne der Gruppe lesen, also nur an Vertraute weitergeben.</li>
@@ -4694,6 +4707,8 @@
     },
     'gp-where': (t) => { const pk = t.dataset.pk; if (gpOpen.has(pk)) { gpOpen.delete(pk); gpAll.delete(pk); } else gpOpen.add(pk); render(); },
     'gp-more': (t) => { const pk = t.dataset.pk; gpAll.has(pk) ? gpAll.delete(pk) : gpAll.add(pk); render(); },
+    'gp-day': (t) => { gpDay = t.dataset.day; render(); },
+    'gp-past': () => { store.settings.gpHidePast = !store.settings.gpHidePast; save(); render(); },
     'gp-all': () => { store.settings.gpHidden = []; save(); render(); },
     clear: async () => {
       actions['close-menu']();
