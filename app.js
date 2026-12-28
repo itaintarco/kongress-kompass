@@ -178,18 +178,30 @@
   const storeJson = () => JSON.stringify({ settings: store.settings, meta: store.meta, lastP: store.lastP });
   function writeStore() {
     seenStore = storeJson();
-    lsPut(STORE_KEY, seenStore);
+    // Nicht gespeichert (Speicher voll)? Dann ist der alte Eintrag kein neuerer Stand eines anderen Tabs
+    if (!lsPut(STORE_KEY, seenStore)) seenStore = lsGet(STORE_KEY);
     backupSoon();
   }
   // Mehrere offene Tabs teilen sich den Speicher. Hat ein anderer Tab gespeichert, gilt
   // dessen Stand, sonst würde dieser hier ihn beim nächsten Speichern überschreiben.
   const lsGet = (k) => { try { return localStorage.getItem(k); } catch (e) { return null; } };
   let seenStore = lsGet(STORE_KEY), seenGroups = null;
+  // Bekannte Gruppen bleiben dieselben Objekte: Ein offener Dialog oder laufender
+  // Abgleich hält sie noch fest und würde sonst an einer alten Kopie arbeiten.
+  function takeGroups(next) {
+    next.list = next.list.map((n) => {
+      const g = gById(n.id);
+      if (!g) return n;
+      for (const k of Object.keys(g)) if (!(k in n)) delete g[k];
+      return Object.assign(g, n);
+    });
+    gs = next;
+  }
   async function pullStore() {
     if (!ready || resetting) return;
     let changed = false;
     const g = lsGet(GROUPS_KEY);
-    if (g !== null && g !== seenGroups) { seenGroups = g; gs = loadGroups(); await setMembers(); changed = true; }
+    if (g !== null && g !== seenGroups) { seenGroups = g; takeGroups(loadGroups()); await setMembers(); changed = true; }
     const cur = lsGet(STORE_KEY);
     if (cur !== null && cur !== seenStore) {
       try {
@@ -365,7 +377,12 @@
           if (packCache.key !== key) return;
           packCache.value = z.length < raw.length ? '2' + b64url(z) : '1' + key;
           syncUrl();
-          if (!resetting && ready) { store.lastP = packCache.value; writeStore(); }
+          if (!resetting && ready) {
+            store.lastP = packCache.value;
+            // Hat ein anderer Tab inzwischen gespeichert, gilt dessen Stand (pullStore)
+            const cur = lsGet(STORE_KEY);
+            if (cur === null || cur === seenStore) writeStore();
+          }
           refreshLinks();
         }).catch(() => { packCache.value = '1' + key; });
       } else {
@@ -1289,11 +1306,12 @@
   }
   function renderTopbar() {
     const titles = { live: L('Live-Fahrplan', 'Live Schedule'), kalender: L('Kalender', 'Calendar'), liste: L('Programm', 'Programme'), mein: L('Mein Fahrplan', 'My schedule'), gruppe: L('Gesamtplan', 'Group plan'), vortragende: L('Vortragende', 'Speakers'), karte: L('Karte', 'Map'), statistik: L('Statistik', 'Statistics'), anleitung: L('Anleitung', 'Guide') };
+    const nSel = data ? myEvents().length : 0;
     $('#topbar').innerHTML = `
       <button type="button" data-action="open-menu" class="rounded-lg p-2 text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-ink-800" aria-label="${L('Menü', 'Menu')}">${icon('menu')}</button>
       <div class="min-w-0 flex-1">
         <div class="truncate font-semibold leading-tight">${titles[route.view]}</div>
-        <div class="truncate text-xs text-slate-500 dark:text-slate-400">${esc(data?.acronym?.toUpperCase() || '')} · ${data ? myEvents().length : 0} ${L('Talks gewählt', 'talks selected')}${navigator.onLine ? '' : ' · <span class="font-semibold text-amber-600 dark:text-amber-400">offline</span>'}${sharing() ? ` · <span data-save-badge>${saveBadge()}</span>` : ''}</div>
+        <div class="truncate text-xs text-slate-500 dark:text-slate-400">${esc(data?.acronym?.toUpperCase() || '')} · ${nSel} ${nSel === 1 ? L('Talk gewählt', 'talk selected') : L('Talks gewählt', 'talks selected')}${navigator.onLine ? '' : ' · <span class="font-semibold text-amber-600 dark:text-amber-400">offline</span>'}${sharing() ? ` · <span data-save-badge>${saveBadge()}</span>` : ''}</div>
       </div>`;
   }
 
@@ -1971,11 +1989,11 @@
     const n = Object.keys(store.sel).length;
     const c = await askChoice(L('Willkommen in der App', 'Welcome to the app'), L(
       `${n ? `<p>Deine <b>${n} Talk${n === 1 ? '' : 's'}</b> sind übernommen.</p>` : ''}
-       <p class="${n ? 'mt-2' : ''}">Die App hat einen <b>eigenen Speicher</b>, getrennt vom Browser. Eine <b>Gruppe</b> und dein Name kommen deshalb nicht automatisch mit.</p>
+       <p class="${n ? 'mt-2' : ''}">Die App hat einen <b>eigenen Speicher</b>, getrennt vom Browser. ${n ? 'Eine <b>Gruppe</b> und dein Name' : 'Dein <b>Plan</b>, deine <b>Gruppe</b> und dein Name'} kommen deshalb nicht automatisch mit.</p>
        <p class="mt-2">So holst du sie herüber: Im Browser <b>Link teilen → „Für mich – aufs Handy“</b> wählen, Link kopieren, hier <b>Link einfügen</b>.</p>
        <p class="mt-2 text-xs text-slate-500 dark:text-slate-400">Später jederzeit im Menü unter „Link einfügen“.</p>`,
       `${n ? `<p>Your <b>${n} talk${n === 1 ? '' : 's'}</b> came along.</p>` : ''}
-       <p class="${n ? 'mt-2' : ''}">The app has its <b>own storage</b>, separate from the browser. So a <b>group</b> and your name do not come along automatically.</p>
+       <p class="${n ? 'mt-2' : ''}">The app has its <b>own storage</b>, separate from the browser. So ${n ? 'a <b>group</b> and your name' : 'your <b>plan</b>, your <b>group</b> and your name'} do not come along automatically.</p>
        <p class="mt-2">To bring them over: in the browser choose <b>Share link → “For me – to my phone”</b>, copy the link, then tap <b>Paste link</b> here.</p>
        <p class="mt-2 text-xs text-slate-500 dark:text-slate-400">You can do this later from the menu under “Paste link”.</p>`),
       [{ id: 'paste', label: L('Link einfügen', 'Paste link'), primary: true }, { id: null, label: n ? L('Nein danke, passt so', 'No thanks, all good') : L('Nein danke', 'No thanks') }]);
@@ -2901,7 +2919,7 @@
     let mode = 'replace';
     if (existing) {
       mode = await askChoice(`${result.count} Talks ${sourceLabel}`,
-        L(`Du hast schon ${existing} Talks gewählt. Sollen die importierten Talks dazukommen oder deine Auswahl ersetzen?`, `You already have ${existing} talks selected. Add the imported talks or replace your selection?`),
+        L(`Du hast schon ${existing} Talk${existing === 1 ? '' : 's'} gewählt. Sollen die importierten Talks dazukommen oder deine Auswahl ersetzen?`, `You already have ${existing} talk${existing === 1 ? '' : 's'} selected. Add the imported talks or replace your selection?`),
         [{ id: 'merge', label: L('Zusammenführen', 'Merge'), primary: true }, { id: 'replace', label: L('Ersetzen', 'Replace') }, { id: null, label: L('Abbrechen', 'Cancel') }]);
       if (!mode) return;
     }
@@ -2991,7 +3009,9 @@
   function saveGroups() {
     if (resetting) return;
     seenGroups = JSON.stringify(gs);
-    groupInUrl = !lsPut(GROUPS_KEY, seenGroups) && hasGroup();
+    const saved = lsPut(GROUPS_KEY, seenGroups);
+    if (!saved) seenGroups = lsGet(GROUPS_KEY);
+    groupInUrl = !saved && hasGroup();
     try { localStorage.removeItem(OLD_GROUP_KEY); } catch (e) { /* gesperrt */ }
     backupSoon();
   }
@@ -3384,7 +3404,7 @@
       const remoteSel = own.data.p ? await decodeP(own.data.p) : {};
       const baseSel = gs.me.baseP ? await decodeP(gs.me.baseP) : {};
       const next = merge3(baseSel, store.sel, remoteSel);
-      if (selKey(next) !== selKey(store.sel)) { store.sel = next; withDur(); merged = true; }
+      if (selKey(next) !== selKey(store.sel)) { store.sel = next; withDur(); merged = true; save(); }   // gleich sichern, das Teilen dauert
     }
     const key = selKey(store.sel);
     const p = encodeSel(store.sel);
@@ -3563,16 +3583,19 @@
     const svg = await qrSvg(url);
     const nG = rg().length;
     const name = esc(myName());
+    const canSend = navigator.share && matchMedia('(pointer: coarse)').matches;
     const c = await askChoice(nG ? L('Auf dein Smartphone mitnehmen', 'Take it to your phone') : L('Geräte verbinden', 'Connect devices'),
       `<p class="rounded-lg bg-amber-50 p-2 text-xs text-amber-800 dark:bg-amber-500/10 dark:text-amber-300">${icon('alert', 'size-3.5 inline')} ${L('Nur an dich selbst schicken – wer diesen Link hat, kann deinen Plan ändern. Für andere gibt es „Einladen“.', 'Only send this to yourself – anyone with this link can change your plan. For others there is “Invite”.')}</p>
        ${svg ? `<div class="mx-auto my-2 w-40 rounded-lg bg-white p-2 sm:w-52 [&_svg]:h-auto [&_svg]:w-full">${svg}</div><p class="text-center text-xs text-slate-500">${L('Mit der Handy-Kamera scannen', 'Scan with your phone camera')}</p>` : ''}
        <p class="mt-2">${!nG ? L('Öffne diesen Link auf deinem anderen Gerät. Danach haben beide denselben Plan, und Änderungen kommen auf beiden an. Dein Plan geht dafür verschlüsselt über öffentliche Server (Nostr-Relays).', 'Open this link on your other device. After that both have the same plan, and changes show up on both. For this your plan travels encrypted over public servers (Nostr relays).') : L(`Öffne diesen Link auf deinem anderen Gerät. Dort bist du dann ebenfalls <b>${name}</b> in ${nG === 1 ? 'deiner Gruppe' : `allen ${nG} Gruppen`} und bearbeitest denselben Plan. Dein jetziger Plan ist die <b>Master-Version</b>: Nach einer Bestätigung ersetzt er den Plan auf dem anderen Gerät. Danach werden Änderungen automatisch abgeglichen.`, `Open this link on your other device. There you are also <b>${name}</b> in ${nG === 1 ? 'your group' : `all ${nG} groups`} and edit the same plan. Your current plan is the <b>master version</b>: after you confirm, it replaces the plan on the other device. After that, changes sync automatically.`)}</p>
        <p class="mt-2 text-xs text-slate-500 dark:text-slate-400">${L('Home-Bildschirm-App auf diesem iPhone? Sie hat einen eigenen Speicher: Link kopieren und in der App unter <b>Link einfügen</b> einsetzen.', 'Home screen app on this iPhone? It has its own storage: copy the link and paste it in the app under <b>Paste link</b>.')}</p>
        <input readonly value="${esc(url)}" class="${inputCls} mt-3 font-mono text-xs" onclick="this.select()">`,
-      [{ id: 'copy', label: navigator.share && matchMedia('(pointer: coarse)').matches ? L('Link senden', 'Send link') : L('Link kopieren', 'Copy link'), primary: true }, { id: null, label: L('Fertig', 'Done') }]);
-    if (c !== 'copy') return;
-    if (navigator.share && matchMedia('(pointer: coarse)').matches) {
-      try { await navigator.share({ title: myName() ? L(`Mein Fahrplan (${myName()})`, `My schedule (${myName()})`) : L('Mein Fahrplan', 'My schedule'), url }); return; } catch (e) { /* abgebrochen */ }
+      (canSend ? [{ id: 'send', label: L('Link senden', 'Send link'), primary: true }, { id: 'copy', label: L('Link kopieren', 'Copy link') }]
+        : [{ id: 'copy', label: L('Link kopieren', 'Copy link'), primary: true }]).concat([{ id: null, label: L('Fertig', 'Done') }]));
+    if (!c) return;
+    if (c === 'send') {
+      try { await navigator.share({ title: myName() ? L(`Mein Fahrplan (${myName()})`, `My schedule (${myName()})`) : L('Mein Fahrplan', 'My schedule'), url }); } catch (e) { /* abgebrochen */ }
+      return;
     }
     try { await navigator.clipboard.writeText(url); toast(L('Geräte-Link kopiert – nur für dich', 'Device link copied – just for you')); } catch (e) { toast(L('Kopieren nicht möglich – bitte markieren und kopieren', 'Copying not possible – please select and copy'), 'warn'); }
   }
@@ -4616,15 +4639,17 @@
     // Auswahl aus der Adresse; ohne p= → zuletzt benutzter Plan
     // Gleich lesen: Sobald gespeichert wird, verschwinden die Schlüssel aus der Adresse
     const q = location.hash.split('?')[1] || '', dev = deviceFromHash(), gk = groupFromHash();
+    const ownEntry = history.state && history.state.app;
     // Der gespeicherte Plan gilt. Ist er nicht lesbar, bleibt der Rohwert liegen
     try { store.sel = store.lastP ? await decodeP(store.lastP) : {}; }
     catch (e) { store.sel = {}; store.meta.badP = store.lastP; }
     ready = true;
+    await pullStore();   // falls ein anderer Tab während des Starts gespeichert hat
     try {
       // Das Symbol auf dem Home-Bildschirm öffnet immer den Link vom Tag des Anlegens, mit
       // dem Plan von damals. Er zählt nur beim allerersten Start der App. Genauso wenig
       // zählt der Plan in einem eigenen, älteren Eintrag aus dem Verlauf.
-      const ownLink = (STANDALONE && (store.lastP || store.meta.appStarted)) || (store.lastP && history.state && history.state.app);
+      const ownLink = (STANDALONE && (store.lastP || store.meta.appStarted)) || (store.lastP && ownEntry);
       if (STANDALONE) store.meta.appStarted = true;
       // Geräte-Link: Dessen Plan wird erst nach Bestätigung übernommen (adoptDevice)
       const linked = dev || ownLink ? null : await selFromQuery(q);
