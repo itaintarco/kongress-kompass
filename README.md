@@ -89,7 +89,7 @@ index.html            Markup, Tailwind theme, APP_VERSION
 app.js                App logic, routing, rendering (no framework)
 group.js              Nostr sync (ES module)
 sw.js                 Service worker
-data/schedule.js      Copy of the schedule (fallback)
+data/schedule.js      Copy of the schedule (fallback) and names of cancelled events
 update-schedule.mjs   Refreshes that copy (Node, needs the network)
 data/venue.js         Halls, rooms and paths for the map and walking times
 data/categories.js    Hand-checked categories for events without a track

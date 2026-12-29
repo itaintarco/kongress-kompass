@@ -245,10 +245,36 @@
     const was = store.meta.known || {}, next = {};
     for (const c of Object.keys(store.sel)) {
       const e = data.byCode[c], h = e ? shortOf(e.guid) : looseHex(c);
-      if (e) next[h] = { t: e.title, s: e.start, e: e.end, r: e.open ? '' : e.room };
-      else if (h && was[h]) next[h] = was[h];
+      if (e) next[h] = { c, t: e.title, s: e.start, e: e.end, r: e.open ? '' : e.room };
+      else { const k = knownOf(c, was); if (k) next[h || c] = k; }
     }
     store.meta.known = next;
+  }
+  // Was über einen gemerkten Talk bekannt ist, der im geladenen Fahrplan fehlt: von diesem
+  // Gerät, sonst aus der mitgelieferten Kopie samt Liste der gestrichenen Events. So steht
+  // der Name auch da, wenn der Plan von einem anderen Gerät oder aus einem Link kommt.
+  function knownOf(c, known = store.meta.known || {}) {
+    const h = looseHex(c);
+    return (h && known[h]) || known[c] || Object.values(known).find((k) => k.c === c) || shippedOf(c);
+  }
+  let shipped = null;   // erst bei Bedarf aufbauen, das sind über 1000 Events
+  function shippedOf(c) {
+    if (!shipped) {
+      shipped = {};
+      const add = (h, code, id, k) => {
+        shipped['u' + h] = k;
+        if (code) shipped[code] = k;
+        if (id) shipped['id' + id] = ('id' + id) in shipped ? null : k;   // Nummer mehrfach vergeben: lieber nichts sagen
+      };
+      for (const x of window.FAHRPLAN_REMOVED || []) add(x.h, x.c, x.i, { h: x.h, t: x.t, s: x.s, e: x.e, r: x.r });
+      const conf = window.FAHRPLAN_FALLBACK && window.FAHRPLAN_FALLBACK.schedule.conference;
+      for (const d of (conf && conf.days) || []) for (const [room, evs] of Object.entries(d.rooms || {})) for (const x of evs) {
+        const s = Date.parse(x.date), [dh, dm] = String(x.duration || '0:0').split(':').map(Number);
+        add(shortOf(x.guid), x.code || String(x.id), x.id, { h: shortOf(x.guid), t: x.title, s, e: s + ((dh || 0) * 60 + (dm || 0)) * MIN, r: room });
+      }
+      for (const x of (window.FAHRPLAN_FALLBACK_EXTRA || {}).events || []) add(shortOf(x.guid), '', null, { h: shortOf(x.guid), t: x.title, s: x.start, e: x.end, r: x.place });
+    }
+    return shipped[c] || null;
   }
   function save() {
     if (resetting || !ready) return;
@@ -296,7 +322,7 @@
   // Events ohne Zahlen-ID: Schlüssel „u“ + die ersten 12 Hex-Zeichen der GUID
   const shortOf = (guid) => String(guid || '').replace(/-/g, '').slice(0, 12).toLowerCase();
   const looseHex = (key) => (/^u([0-9a-f]{12})$/.exec(key) || [])[1] || null;
-  const hexOf = (key) => { const e = data && data.byCode[key]; return e ? shortOf(e.guid) : looseHex(key); };
+  const hexOf = (key) => { const e = data && data.byCode[key]; return e ? shortOf(e.guid) : looseHex(key) || (!/^id\d+$/.test(key) && (shippedOf(key) || {}).h) || null; };
   function packSel(sel) {
     const out = [];
     const v = (n) => { n = Math.max(0, Math.floor(n) || 0); while (n > 127) { out.push((n & 127) | 128); n = Math.floor(n / 128); } out.push(n); };
@@ -2054,7 +2080,7 @@
 
   // Gemerkter Talk, der im geladenen Fahrplan fehlt: was beim Merken bekannt war
   function missLabel(c) {
-    const k = (store.meta.known || {})[looseHex(c)], title = k ? k.t : (store.meta.titles || {})[c];
+    const k = knownOf(c), title = k ? k.t : (store.meta.titles || {})[c];
     if (!title) return `Code <code>${esc(c)}</code>`;
     return `${esc(title)}${k ? `<span class="block text-xs opacity-80">${esc(fWeekdayShort.format(k.s))} ${hm(k.s)}–${endHm(k.s, k.e)} · ${esc(k.r || L('Ort noch offen', 'Location TBD'))}</span>` : ''}`;
   }
