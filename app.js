@@ -2084,6 +2084,16 @@
     if (!title) return `Code <code>${esc(c)}</code>`;
     return `${esc(title)}${k ? `<span class="block text-xs opacity-80">${esc(fWeekdayShort.format(k.s))} ${hm(k.s)}–${endHm(k.s, k.e)} · ${esc(k.r || L('Ort noch offen', 'Location TBD'))}</span>` : ''}`;
   }
+  // Beendete Talks eines Tages, zugeklappt
+  const pastOpen = new Set();   // Tage
+  function pastFold(day, n, rows) {
+    const open = pastOpen.has(day);
+    return `
+      <button type="button" data-action="past" data-past-day="${day}" aria-expanded="${open}" class="no-print mb-1.5 flex w-full items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-left text-sm font-medium text-slate-600 hover:bg-slate-100 dark:border-ink-800 dark:bg-ink-900 dark:text-slate-300 dark:hover:bg-ink-850">
+        ${icon('check', 'size-4 text-slate-400')}<span class="flex-1">${n === 1 ? L('1 beendeter Talk', '1 finished talk') : L(`${n} beendete Talks`, `${n} finished talks`)}</span>
+        <span class="transition-transform ${open ? 'rotate-180' : ''}">${icon('chevron', 'size-4')}</span></button>
+      <ol class="relative mb-1.5 space-y-1.5 ${open ? '' : 'hidden print:block'}">${rows.join('')}</ol>`;
+  }
   function renderMine() {
     const list = myEvents();
     const miss = missing();
@@ -2099,14 +2109,20 @@
       // Mehrtägige zuerst und ohne Pausen/Wege: Sie laufen neben den Talks her
       const long = active.filter((e) => isLong(win(e)));
       const units = planUnits(active.filter((e) => !isLong(win(e))), states);
-      const rows = long.map((e) => agendaItem(e, win(e), 'plain', t));
+      // Beendetes klappt pro Tag zu einer Zeile zusammen
+      const over = (e) => win(e).to <= t;
+      const past = [], coming = [];
+      long.forEach((e) => (over(e) ? past : coming).push(agendaItem(e, win(e), 'plain', t)));
       units.forEach((u, i) => {
+        const rows = [...u.items, ...u.alts].every(over) ? past : coming;
+        // Pause und Weg vor dem nächsten Talk bleiben sichtbar, bis er anfängt
+        const gaps = u.from <= t ? past : rows;
         const prevU = units[i - 1];
         const gap = prevU ? Math.round((u.from - prevU.to) / MIN) : -1;
         const free = () => gap >= 60 ? L(`${durLabel(gap)} frei`, `${durLabel(gap)} free`) : L(`${gap} min Pause`, `${gap} min break`);
         if (gap >= 0 && (u.open || prevU.open)) {
           // Der Weg hängt davon ab, welche Option es wird
-          if (gap > 0) rows.push(gapRow(gap >= 45 ? 'coffee' : 'arrow', L('mindestens ', 'at least ') + free(), 'text-slate-500 dark:text-slate-400'));
+          if (gap > 0) gaps.push(gapRow(gap >= 45 ? 'coffee' : 'arrow', L('mindestens ', 'at least ') + free(), 'text-slate-500 dark:text-slate-400'));
         } else if (gap >= 0) {
           const prev = prevU.items[0], e = u.items[0];
           const open = prev.open || e.open;   // Ort unbekannt → keine Aussage über den Weg
@@ -2123,15 +2139,18 @@
             if (roomChange) txt.push(move);
             // Lage bekannt: Weg plus etwas Luft. Sonst pauschal unter 10 Minuten.
             const tight = roomChange && !open && gap < (way ? way.min + WALK_SPARE : 10);
-            rows.push(gapRow(gap >= 45 ? 'coffee' : 'arrow', txt.join(' · ') + (tight ? L(' – knapp!', ' – tight!') : ''), tight ? 'text-amber-600 dark:text-amber-400' : 'text-slate-500 dark:text-slate-400'));
+            gaps.push(gapRow(gap >= 45 ? 'coffee' : 'arrow', txt.join(' · ') + (tight ? L(' – knapp!', ' – tight!') : ''), tight ? 'text-amber-600 dark:text-amber-400' : 'text-slate-500 dark:text-slate-400'));
           } else {
-            rows.push(gapRow('arrow', L('Direkt im selben Raum weiter', 'Straight on in the same room'), 'text-slate-500 dark:text-slate-400'));
+            gaps.push(gapRow('arrow', L('Direkt im selben Raum weiter', 'Straight on in the same room'), 'text-slate-500 dark:text-slate-400'));
           }
         }
         rows.push(u.open ? openSlot(u, states, t) : agendaItem(u.items[0], win(u.items[0]), states[u.items[0].guid].st, t) + altList(u, t));
       });
       const out = skipped.filter((e) => e.day === d.index);
-      if (out.length) rows.push(`<li class="pt-2 text-xs font-semibold text-slate-500 dark:text-slate-400">${L('Übersprungen', 'Skipped')}</li>`, ...out.map((e) => agendaItem(e, win(e), 'skip', t)));
+      for (const [rows, list] of [[past, out.filter(over)], [coming, out.filter((e) => !over(e))]]) {
+        if (list.length) rows.push(`<li class="pt-2 text-xs font-semibold text-slate-500 dark:text-slate-400">${L('Übersprungen', 'Skipped')}</li>`, ...list.map((e) => agendaItem(e, win(e), 'skip', t)));
+      }
+      const nPast = units.filter((u) => [...u.items, ...u.alts].every(over)).reduce((n, u) => n + u.items.length + u.alts.length, 0) + long.filter(over).length + out.filter(over).length;
       const span = units.length ? ` · ${hm(units[0].from)}–${hm(Math.max(...units.map((u) => u.to)))}`
         : long.length ? ` · ${hm(win(long[0]).from)}–${endHm(win(long[0]).from, win(long[0]).to)}` : '';
       return `
@@ -2140,7 +2159,8 @@
             <h2 class="text-lg font-bold">${esc(d.label)}</h2>
             <span class="text-sm text-slate-500 dark:text-slate-400">${L('Tag', 'Day')} ${d.index} · ${items.length} Talk${items.length > 1 ? 's' : ''}${span}</span>
           </div>
-          <ol class="relative space-y-1.5">${rows.join('')}</ol>
+          ${nPast ? pastFold(d.index, nPast, past) : ''}
+          ${coming.length ? `<ol class="relative space-y-1.5">${coming.join('')}</ol>` : ''}
         </section>`;
     }).join('');
 
@@ -4114,7 +4134,7 @@
       <p>The <b>Live Schedule</b> (bottom left on the phone) shows only what is on now and what is up next, with all the options you saved for that time. <b>“Pick this one”</b> settles it and hides the alternatives (<b>“Undo pick”</b> brings them back), <b>“Skip”</b> drops the slot. Skipped talks stay saved, and <b>“Go after all”</b> brings them back.</p>
       <p>If the app knows which room you are in, it also tells you <b>when to leave</b>. In a group, tap a name at the top to see the same view for that person.</p>`],
     ['mein', 'star', 'My schedule', `
-      <p><b>My schedule</b> shows only your talks, sorted by day, with room and times. At the top you see what is <b>on now</b> and <b>up next</b>; the <b>Live Schedule</b> shows all options for it.</p>
+      <p><b>My schedule</b> shows only your talks, sorted by day, with room and times. Finished talks are folded away for each day; tap <b>“… finished talks”</b> to see them. At the top you see what is <b>on now</b> and <b>up next</b>; the <b>Live Schedule</b> shows all options for it.</p>
       <p>Talks at the same time are grouped into one block. <b>“Pick this one”</b> settles it, now or later. The others are kept as <b>alternatives</b>, so you can switch at any time, for example when the room is full. Breaks, walks and statistics follow your pick.</p>
       <p>Between two talks you see the estimated walk. <b>“tight!”</b> means the break is barely enough for it, or too short.</p>`],
     ['karte', 'map', 'Map', `
@@ -4202,7 +4222,7 @@
         <p>Der <b>Live-Fahrplan</b> (auf dem Handy unten links) zeigt nur, was jetzt läuft und was als Nächstes kommt, mit allen Optionen, die du dir für die Zeit gemerkt hast. Mit <b>„Diesen nehmen“</b> legst du dich fest, die Alternativen sind dann ausgeblendet (<b>„Wieder offen lassen“</b> holt sie zurück). Mit <b>„Überspringen“</b> lässt du die Zeit aus. Übersprungene Talks bleiben gemerkt, <b>„Doch hingehen“</b> holt sie zurück.</p>
         <p>Weiß die App, in welchem Raum du bist, steht dort auch, <b>wann du losgehen musst</b>. In einer Gruppe tippst du oben auf einen Namen und siehst dieselbe Ansicht für diese Person.</p>`],
       ['mein', 'star', 'Mein Fahrplan', `
-        <p>Unter <b>Mein Fahrplan</b> stehen nur deine Talks, nach Tagen sortiert, mit Raum und Zeiten. Oben steht, was <b>gerade läuft</b> und was <b>als Nächstes</b> kommt; alle Optionen dafür zeigt der <b>Live-Fahrplan</b>.</p>
+        <p>Unter <b>Mein Fahrplan</b> stehen nur deine Talks, nach Tagen sortiert, mit Raum und Zeiten. Beendete Talks sind pro Tag zugeklappt, ein Tipp auf <b>„… beendete Talks“</b> zeigt sie. Oben steht, was <b>gerade läuft</b> und was <b>als Nächstes</b> kommt; alle Optionen dafür zeigt der <b>Live-Fahrplan</b>.</p>
         <p>Talks zur selben Zeit stehen zusammen in einem Block. Mit <b>„Diesen nehmen“</b> legst du dich fest, jetzt oder später. Die anderen bleiben als <b>Alternativen</b> erhalten. So kannst du jederzeit wechseln, zum Beispiel wenn der Saal voll ist. Pausen, Wege und Statistik richten sich nach deiner Wahl.</p>
         <p>Zwischen zwei Talks steht der geschätzte Weg. <b>„knapp!“</b> heißt: Die Pause reicht dafür gerade so oder nicht.</p>`],
       ['karte', 'map', 'Karte', `
@@ -4303,10 +4323,14 @@
     } else if (route.view === 'mein') {
       if (document.querySelector('#view [data-notice]')) return null;
       const going = new Set(goingEvents().filter((e) => !isLong(win(e))).map((e) => e.guid));
-      rows = [...document.querySelectorAll('#view section [data-open]')].filter((r) => going.has(r.dataset.open));
+      rows = [...document.querySelectorAll('#view section [data-open]')].filter((r) => going.has(r.dataset.open) && r.offsetParent);   // ohne Zugeklapptes
       hit = rows.find((r) => win(data.byGuid[r.dataset.open]).to > t);
       hit = hit && (hit.closest('[data-slot]') || hit);
-      if (hit && hit.contains(rows[0])) return null;
+      if (!hit) return null;
+      // Steht im Tag nichts Beendetes offen darüber, ist die Überschrift des Tages der Start
+      const day = hit.closest('section'), first = rows.find((r) => day.contains(r));
+      if (hit.contains(first)) return day === document.querySelector('#view section') ? null : day;
+      return hit;
     }
     return hit && hit !== rows[0] ? hit : null;
   }
@@ -4355,7 +4379,7 @@
     const main = $('#main');
     const keep = main.scrollTop;
     // Beim Wechsel der Ansicht startet alles rund um die Gruppe wieder zugeklappt
-    if (route.view !== foldView) { foldView = route.view; listCompact = false; groupCardOpen = othersOpen = false; gpOpen.clear(); gpAll.clear(); }
+    if (route.view !== foldView) { foldView = route.view; listCompact = false; groupCardOpen = othersOpen = false; pastOpen.clear(); gpOpen.clear(); gpAll.clear(); }
     if (route.view === 'kalender') renderCalendar(opts);
     else if (route.view === 'live') renderLive();
     else if (route.view === 'liste') renderList();
@@ -4474,6 +4498,7 @@
     skip: (t) => setSkip(t.dataset.guids.split(',').map((g) => data.byGuid[g]), true),
     unskip: (t) => setSkip([data.byGuid[t.dataset.guid]], false),
     'live-person': (t) => { livePk = t.dataset.pk; render({ scroll: true }); },
+    past: (t) => { const d = +t.dataset.pastDay; pastOpen.has(d) ? pastOpen.delete(d) : pastOpen.add(d); render(); },
     alts: (t) => { const g = t.dataset.guid; altOpen.has(g) ? altOpen.delete(g) : altOpen.add(g); render(); },
     // Unklarer alter Eintrag: der gewählte Termin übernimmt Zeiten und Notiz
     which: (el) => {
