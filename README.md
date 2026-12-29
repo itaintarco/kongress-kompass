@@ -17,7 +17,7 @@ Each link opens the GitHub Pages demo. Nothing is sent anywhere: the selection l
 
 | Example | Link | What you see |
 |---|---|---|
-| Empty app | [open](https://itaintarco.github.io/kongress-kompass/) | Calendar of day 1, rooms as columns. Tap **+** on a talk to add it. |
+| Empty app | [open](https://itaintarco.github.io/kongress-kompass/) | Your own schedule, still empty. Open the calendar or the list and tap **+** on a talk to add it. |
 | Example plan (13 talks) | [open](https://itaintarco.github.io/kongress-kompass/#/mein?p=1DZAUAAIAAQCFAwCNAQAZAOQBALgCAD8AAQDFAQAPAAoA) | **Mein Fahrplan**: talks per day, breaks, room changes (“knapp!” = tight), talks at the same time as one block to pick from. |
 | Same plan in the calendar | [open](https://itaintarco.github.io/kongress-kompass/#/kalender?day=1&p=1DZAUAAIAAQCFAwCNAQAZAOQBALgCAD8AAQDFAQAPAAoA) | Selected talks are highlighted in the room grid. |
 | Simulated congress time | [open](https://itaintarco.github.io/kongress-kompass/?now=2026-12-27T11:45#/live?p=1DZAUAAIAAQCFAwCNAQAZAOQBALgCAD8AAQDFAQAPAAoA) | `?now=` fixes the clock: **Live Schedule** with “Jetzt” (running now, two overlapping talks) and “Als Nächstes” (next), “now” line in the calendar. |
@@ -223,7 +223,7 @@ Triggers: `visibilitychange` (at most every 2 min), `online`, 8 s after start, e
 
 ### Release
 
-1. In `index.html`, set `window.APP_VERSION` **and** all six `?v=` (`data/schedule.js`, `data/venue.js`, `data/categories.js`, `data/event-info.js`, `app.js`, `group.js`) to the same new number (currently `81`).
+1. In `index.html`, set `window.APP_VERSION` **and** all six `?v=` (`data/schedule.js`, `data/venue.js`, `data/categories.js`, `data/event-info.js`, `app.js`, `group.js`) to the same new number (currently `82`).
 2. GitHub Pages: push. Own web server: run `./build.sh` and upload the contents of `build/` (only the files the site needs; the script stops if the version numbers do not match).
 
 New file names → no stale browser or CDN cache; `sw.js?v=N` registers again.

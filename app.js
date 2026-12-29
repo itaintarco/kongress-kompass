@@ -115,7 +115,7 @@
     try { s = JSON.parse(localStorage.getItem(STORE_KEY)) || {}; } catch (e) { s = {}; }
     return {
       sel: {},
-      settings: Object.assign({ theme: 'system', onlyMine: false, hiddenRooms: [], view: 'kalender' }, s.settings || {}),
+      settings: Object.assign({ theme: 'system', onlyMine: false, hiddenRooms: [] }, s.settings || {}),
       meta: s.meta || {},
       lastP: typeof s.lastP === 'string' ? s.lastP : '',
     };
@@ -1062,7 +1062,7 @@
   }
 
   // ---------------------------------------------------------------- Routing
-  let route = { view: store.settings.view || 'kalender', day: 1, e: null };
+  let route = { view: 'mein', day: 1, e: null };
   let modalPushed = false;
 
   function defaultDay() {
@@ -1076,7 +1076,7 @@
     const h = location.hash.replace(/^#\/?/, '');
     const [p, q = ''] = h.split('?');
     const params = new URLSearchParams(q);
-    const view = VIEWS.includes(p) ? p : (store.settings.view || 'kalender');
+    const view = VIEWS.includes(p) ? p : 'mein';
     const day = parseInt(params.get('day'), 10);
     route = { view, day: Number.isFinite(day) ? day : (route.day || defaultDay()), e: params.get('e'), o: params.get('o'), von: params.get('von') };
   }
@@ -1094,7 +1094,7 @@
   const shareUrl = (view = 'mein') => location.origin + location.pathname + hashFor({ view, day: route.day, e: null });
   function go(patch) {
     const next = Object.assign({}, route, patch);
-    if (next.view !== route.view) { next.e = null; store.settings.view = next.view; save(); }
+    if (next.view !== route.view) next.e = null;
     location.hash = hashFor(next);
   }
   function openDetail(guid) {
@@ -2002,7 +2002,7 @@
     if (navigator.onLine && window.caches) {
       try { await Promise.all((await caches.keys()).filter((k) => k.startsWith('fahrplan-')).map((k) => caches.delete(k))); } catch (e) { /* egal */ }
     }
-    location.replace(location.pathname + location.search + '#/kalender');
+    location.replace(location.pathname + location.search + '#/mein');
     setTimeout(() => location.reload(), 50);
   }
 
@@ -4118,7 +4118,7 @@
   const HELP_EN = [
     ['start', 'star', 'Picking talks', `
       <p>In the <b>calendar</b> (all halls side by side) or the <b>list</b>, tap <b>＋</b> on a talk. An orange tick shows it is selected. Tap again to remove it.</p>
-      <p>Calendar, list and <b>My schedule</b> start at the current time. Tap the menu item again to get back there.</p>
+      <p>The app opens with <b>My schedule</b>. Calendar, list and <b>My schedule</b> start at the current time. Tap the menu item again to get back there.</p>
       <p>While you scroll the list, search and filters shrink to one line. Tap that line to open them again.</p>
       <ul>
         <li>Switch the <b>day</b> at the top. Under <b>“Rooms”</b> you can hide halls. With a mouse, <b>click and drag</b> between talks to move the calendar in any direction. On the far right, <b>“No fixed room”</b> lists events whose location is still open or only described.</li>
@@ -4206,7 +4206,7 @@
     const sections = EN ? HELP_EN : [
       ['start', 'star', 'Talks auswählen', `
         <p>Im <b>Kalender</b> (alle Säle nebeneinander) oder in der <b>Liste</b> tippst du bei einem Talk auf <b>＋</b>. Ein orangefarbener Haken zeigt: gewählt. Nochmal tippen entfernt ihn.</p>
-        <p>Kalender, Liste und <b>Mein Fahrplan</b> starten bei der aktuellen Zeit. Nochmal auf den Menüpunkt tippen bringt dich dorthin zurück.</p>
+        <p>Die App öffnet mit <b>Mein Fahrplan</b>. Kalender, Liste und <b>Mein Fahrplan</b> starten bei der aktuellen Zeit. Nochmal auf den Menüpunkt tippen bringt dich dorthin zurück.</p>
         <p>Beim Scrollen in der Liste schrumpfen Suche und Filter auf eine Zeile. Ein Tipp darauf klappt sie wieder auf.</p>
         <ul>
           <li>Oben wechselst du den <b>Tag</b>. Unter <b>„Räume“</b> blendest du Säle aus. Mit der Maus verschiebst du den Kalender bei <b>gedrückter Taste</b> zwischen den Talks in alle Richtungen. Ganz rechts unter <b>„Ohne festen Raum“</b> stehen Events, deren Ort noch offen oder nur beschrieben ist.</li>
@@ -4683,6 +4683,12 @@
     await readSaved();
     if (raw) data = normalize(raw);
     parseHash();
+    // Ein neuer Start der Web-App beginnt immer in „Mein Fahrplan“, auch wenn das Symbol auf
+    // einer anderen Ansicht angelegt wurde. Neuladen (Update, Theme) bleibt, wo man war.
+    try {
+      if (STANDALONE && !sessionStorage.getItem(KEY_PREFIX + 'started')) { route.view = 'mein'; route.e = null; }
+      sessionStorage.setItem(KEY_PREFIX + 'started', '1');
+    } catch (e) { /* gesperrt */ }
     if (data) {
       if (!location.hash.includes('day=')) route.day = defaultDay();
       if (!data.days.some((d) => d.index === route.day)) route.day = defaultDay();
