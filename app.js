@@ -2084,16 +2084,12 @@
     if (!title) return `Code <code>${esc(c)}</code>`;
     return `${esc(title)}${k ? `<span class="block text-xs opacity-80">${esc(fWeekdayShort.format(k.s))} ${hm(k.s)}–${endHm(k.s, k.e)} · ${esc(k.r || L('Ort noch offen', 'Location TBD'))}</span>` : ''}`;
   }
-  // Beendete Talks eines Tages, zugeklappt
-  const pastOpen = new Set();   // Tage
-  function pastFold(day, n, rows) {
-    const open = pastOpen.has(day);
-    return `
-      <button type="button" data-action="past" data-past-day="${day}" aria-expanded="${open}" class="no-print mb-1.5 flex w-full items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-left text-sm font-medium text-slate-600 hover:bg-slate-100 dark:border-ink-800 dark:bg-ink-900 dark:text-slate-300 dark:hover:bg-ink-850">
+  // Alles Beendete, auch ganze Tage, steckt hinter einer einzigen Zeile
+  let pastOpen = false;
+  const pastFold = (n) => `
+      <button type="button" data-action="past" aria-expanded="${pastOpen}" class="no-print mt-6 flex w-full items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-left text-sm font-medium text-slate-600 hover:bg-slate-100 dark:border-ink-800 dark:bg-ink-900 dark:text-slate-300 dark:hover:bg-ink-850">
         ${icon('check', 'size-4 text-slate-400')}<span class="flex-1">${n === 1 ? L('1 beendeter Talk', '1 finished talk') : L(`${n} beendete Talks`, `${n} finished talks`)}</span>
-        <span class="transition-transform ${open ? 'rotate-180' : ''}">${icon('chevron', 'size-4')}</span></button>
-      <ol class="relative mb-1.5 space-y-1.5 ${open ? '' : 'hidden print:block'}">${rows.join('')}</ol>`;
-  }
+        <span class="transition-transform ${pastOpen ? 'rotate-180' : ''}">${icon('chevron', 'size-4')}</span></button>`;
   function renderMine() {
     const list = myEvents();
     const miss = missing();
@@ -2102,6 +2098,8 @@
     const t = now();
     const skipped = list.filter((e) => states[e.guid].st === 'skip');
 
+    let nPast = 0;
+    const folded = pastOpen ? '' : 'hidden print:block';
     const daySections = data.days.map((d) => {
       const items = list.filter((e) => e.day === d.index);
       if (!items.length) return '';
@@ -2109,7 +2107,6 @@
       // Mehrtägige zuerst und ohne Pausen/Wege: Sie laufen neben den Talks her
       const long = active.filter((e) => isLong(win(e)));
       const units = planUnits(active.filter((e) => !isLong(win(e))), states);
-      // Beendetes klappt pro Tag zu einer Zeile zusammen
       const over = (e) => win(e).to <= t;
       const past = [], coming = [];
       long.forEach((e) => (over(e) ? past : coming).push(agendaItem(e, win(e), 'plain', t)));
@@ -2150,16 +2147,16 @@
       for (const [rows, list] of [[past, out.filter(over)], [coming, out.filter((e) => !over(e))]]) {
         if (list.length) rows.push(`<li class="pt-2 text-xs font-semibold text-slate-500 dark:text-slate-400">${L('Übersprungen', 'Skipped')}</li>`, ...list.map((e) => agendaItem(e, win(e), 'skip', t)));
       }
-      const nPast = units.filter((u) => [...u.items, ...u.alts].every(over)).reduce((n, u) => n + u.items.length + u.alts.length, 0) + long.filter(over).length + out.filter(over).length;
+      nPast += units.filter((u) => [...u.items, ...u.alts].every(over)).reduce((n, u) => n + u.items.length + u.alts.length, 0) + long.filter(over).length + out.filter(over).length;
       const span = units.length ? ` · ${hm(units[0].from)}–${hm(Math.max(...units.map((u) => u.to)))}`
         : long.length ? ` · ${hm(win(long[0]).from)}–${endHm(win(long[0]).from, win(long[0]).to)}` : '';
       return `
-        <section class="mt-6">
+        <section class="mt-6 ${coming.length ? '' : folded}">
           <div class="mb-2 flex items-baseline gap-2">
             <h2 class="text-lg font-bold">${esc(d.label)}</h2>
             <span class="text-sm text-slate-500 dark:text-slate-400">${L('Tag', 'Day')} ${d.index} · ${items.length} Talk${items.length > 1 ? 's' : ''}${span}</span>
           </div>
-          ${nPast ? pastFold(d.index, nPast, past) : ''}
+          ${past.length ? `<ol class="relative mb-1.5 space-y-1.5 ${folded}">${past.join('')}</ol>` : ''}
           ${coming.length ? `<ol class="relative space-y-1.5">${coming.join('')}</ol>` : ''}
         </section>`;
     }).join('');
@@ -2208,7 +2205,7 @@
         ${othersCard()}
         ${appWelcome()}
         ${changedBox()}${whichBox}${missBox}
-        ${list.length ? daySections : empty}
+        ${list.length ? (nPast ? pastFold(nPast) : '') + daySections : empty}
       </div>`;
   }
   function gapRow(ic, html, cls) {
@@ -4134,7 +4131,7 @@
       <p>The <b>Live Schedule</b> (bottom left on the phone) shows only what is on now and what is up next, with all the options you saved for that time. <b>“Pick this one”</b> settles it and hides the alternatives (<b>“Undo pick”</b> brings them back), <b>“Skip”</b> drops the slot. Skipped talks stay saved, and <b>“Go after all”</b> brings them back.</p>
       <p>If the app knows which room you are in, it also tells you <b>when to leave</b>. In a group, tap a name at the top to see the same view for that person.</p>`],
     ['mein', 'star', 'My schedule', `
-      <p><b>My schedule</b> shows only your talks, sorted by day, with room and times. Finished talks are folded away for each day; tap <b>“… finished talks”</b> to see them. At the top you see what is <b>on now</b> and <b>up next</b>; the <b>Live Schedule</b> shows all options for it.</p>
+      <p><b>My schedule</b> shows only your talks, sorted by day, with room and times. Finished talks and past days are folded away; tap <b>“… finished talks”</b> to see them. At the top you see what is <b>on now</b> and <b>up next</b>; the <b>Live Schedule</b> shows all options for it.</p>
       <p>Talks at the same time are grouped into one block. <b>“Pick this one”</b> settles it, now or later. The others are kept as <b>alternatives</b>, so you can switch at any time, for example when the room is full. Breaks, walks and statistics follow your pick.</p>
       <p>Between two talks you see the estimated walk. <b>“tight!”</b> means the break is barely enough for it, or too short.</p>`],
     ['karte', 'map', 'Map', `
@@ -4222,7 +4219,7 @@
         <p>Der <b>Live-Fahrplan</b> (auf dem Handy unten links) zeigt nur, was jetzt läuft und was als Nächstes kommt, mit allen Optionen, die du dir für die Zeit gemerkt hast. Mit <b>„Diesen nehmen“</b> legst du dich fest, die Alternativen sind dann ausgeblendet (<b>„Wieder offen lassen“</b> holt sie zurück). Mit <b>„Überspringen“</b> lässt du die Zeit aus. Übersprungene Talks bleiben gemerkt, <b>„Doch hingehen“</b> holt sie zurück.</p>
         <p>Weiß die App, in welchem Raum du bist, steht dort auch, <b>wann du losgehen musst</b>. In einer Gruppe tippst du oben auf einen Namen und siehst dieselbe Ansicht für diese Person.</p>`],
       ['mein', 'star', 'Mein Fahrplan', `
-        <p>Unter <b>Mein Fahrplan</b> stehen nur deine Talks, nach Tagen sortiert, mit Raum und Zeiten. Beendete Talks sind pro Tag zugeklappt, ein Tipp auf <b>„… beendete Talks“</b> zeigt sie. Oben steht, was <b>gerade läuft</b> und was <b>als Nächstes</b> kommt; alle Optionen dafür zeigt der <b>Live-Fahrplan</b>.</p>
+        <p>Unter <b>Mein Fahrplan</b> stehen nur deine Talks, nach Tagen sortiert, mit Raum und Zeiten. Beendete Talks und vergangene Tage sind zugeklappt, ein Tipp auf <b>„… beendete Talks“</b> zeigt sie. Oben steht, was <b>gerade läuft</b> und was <b>als Nächstes</b> kommt; alle Optionen dafür zeigt der <b>Live-Fahrplan</b>.</p>
         <p>Talks zur selben Zeit stehen zusammen in einem Block. Mit <b>„Diesen nehmen“</b> legst du dich fest, jetzt oder später. Die anderen bleiben als <b>Alternativen</b> erhalten. So kannst du jederzeit wechseln, zum Beispiel wenn der Saal voll ist. Pausen, Wege und Statistik richten sich nach deiner Wahl.</p>
         <p>Zwischen zwei Talks steht der geschätzte Weg. <b>„knapp!“</b> heißt: Die Pause reicht dafür gerade so oder nicht.</p>`],
       ['karte', 'map', 'Karte', `
@@ -4329,7 +4326,7 @@
       if (!hit) return null;
       // Steht im Tag nichts Beendetes offen darüber, ist die Überschrift des Tages der Start
       const day = hit.closest('section'), first = rows.find((r) => day.contains(r));
-      if (hit.contains(first)) return day === document.querySelector('#view section') ? null : day;
+      if (hit.contains(first)) return day === [...document.querySelectorAll('#view section')].find((x) => x.offsetParent) ? null : day;
       return hit;
     }
     return hit && hit !== rows[0] ? hit : null;
@@ -4379,7 +4376,7 @@
     const main = $('#main');
     const keep = main.scrollTop;
     // Beim Wechsel der Ansicht startet alles rund um die Gruppe wieder zugeklappt
-    if (route.view !== foldView) { foldView = route.view; listCompact = false; groupCardOpen = othersOpen = false; pastOpen.clear(); gpOpen.clear(); gpAll.clear(); }
+    if (route.view !== foldView) { foldView = route.view; listCompact = false; groupCardOpen = othersOpen = false; pastOpen = false; gpOpen.clear(); gpAll.clear(); }
     if (route.view === 'kalender') renderCalendar(opts);
     else if (route.view === 'live') renderLive();
     else if (route.view === 'liste') renderList();
@@ -4498,7 +4495,7 @@
     skip: (t) => setSkip(t.dataset.guids.split(',').map((g) => data.byGuid[g]), true),
     unskip: (t) => setSkip([data.byGuid[t.dataset.guid]], false),
     'live-person': (t) => { livePk = t.dataset.pk; render({ scroll: true }); },
-    past: (t) => { const d = +t.dataset.pastDay; pastOpen.has(d) ? pastOpen.delete(d) : pastOpen.add(d); render(); },
+    past: () => { pastOpen = !pastOpen; render(); },
     alts: (t) => { const g = t.dataset.guid; altOpen.has(g) ? altOpen.delete(g) : altOpen.add(g); render(); },
     // Unklarer alter Eintrag: der gewählte Termin übernimmt Zeiten und Notiz
     which: (el) => {
