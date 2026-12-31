@@ -2761,11 +2761,13 @@
     detailOpen = !!e;
     markStyle.textContent = !e && markGuid ? `#view [data-open="${CSS.escape(markGuid)}"] { background-image: linear-gradient(rgb(14 165 233 / .09), rgb(14 165 233 / .09)); }` : '';
   }
+  let modalGuid = null;
   function renderModal() {
     const root = $('#modal-root');
+    const top = root.querySelector('.sheet-max .overflow-y-auto')?.scrollTop || 0;
     const e = route.e && data ? (data.byGuid[route.e] || data.byCode[route.e]) : null;
     renderMark(e);
-    if (!e) { root.innerHTML = ''; document.body.style.overflow = ''; return; }
+    if (!e) { modalGuid = null; root.innerHTML = ''; document.body.style.overflow = ''; return; }
     const sel = isSel(e.guid);
     const w = win(e);
     const states = sel ? myStates() : {};
@@ -2894,6 +2896,9 @@
         </div>
       </div>`;
     document.body.style.overflow = 'hidden';
+    // Neu gezeichnet, aber derselbe Talk: an der gelesenen Stelle bleiben
+    if (modalGuid === e.guid) { const box = root.querySelector('.sheet-max .overflow-y-auto'); if (box) box.scrollTop = top; }
+    modalGuid = e.guid;
   }
 
   // Uhrzeit aus einem <input type="time"> auf den Talk beziehen (auch über Mitternacht)
