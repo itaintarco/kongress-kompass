@@ -278,6 +278,7 @@
   }
   function save() {
     if (resetting || !ready) return;
+    if (store.meta.hubGone) store.meta.hubGone = store.meta.hubGone.filter((c) => !store.sel[c]);   // wieder im Plan
     store.lastP = encodeSel(store.sel);
     keepKnown();
     recordSeen();
@@ -854,6 +855,7 @@
     else if (manual && live && extraFailed) toast(L('Events ohne festen Raum konnten nicht geladen werden', 'Events without a fixed room could not be loaded'), 'warn');
     else if (manual && live) toast(L('Fahrplan ist aktuell', 'Schedule is up to date'));
     else if (manual) toast(navigator.onLine ? L('Der CCC-Server antwortet gerade nicht', 'The CCC server is not responding right now') : L('Kein Netz – du siehst den zuletzt geladenen Fahrplan', 'No connection – showing the last loaded schedule'), 'warn');
+    refreshHub();   // jetzt sind vielleicht Favoriten bekannt, die vorher noch fehlten
   }
   const dataStand = () => (loadFailed || !store.meta.fetchedAt ? data && data.stamp : store.meta.fetchedAt);
   // Hinweis über der Ansicht, solange der Fahrplan nicht neu geladen werden konnte
@@ -1047,6 +1049,14 @@
   }
   function toggleSel(e) {
     if (!e) return;
+    if (viaHub(e)) {
+      if (navigator.onLine) {
+        hubTriedAt = 0;   // beim Zurückkommen sofort neu laden
+        window.open(e.url, '_blank', 'noopener');
+        return;
+      }
+      toast(L('Offline: nur hier geändert, nicht im Hub', 'Offline: changed here only, not in the Hub'), 'warn');
+    }
     if (store.sel[e.code]) {
       delete store.sel[e.code];
       toast(L(`Entfernt: ${e.title}`, `Removed: ${e.title}`));
@@ -1113,7 +1123,7 @@
       ? await askChoice(L('Anderen Fahrplan öffnen?', 'Open another schedule?'), L(`Der Link enthält ${n} Talks. Deine aktuelle Auswahl ersetzen oder beide zusammenführen?`, `The link contains ${n} talks. Replace your current selection or merge both?`),
         [{ id: 'replace', label: L('Ersetzen', 'Replace'), primary: true }, { id: 'merge', label: L('Zusammenführen', 'Merge') }, { id: null, label: L('Behalten', 'Keep mine') }])
       : n ? 'replace' : null;
-    if (choice === 'replace') store.sel = other;
+    if (choice === 'replace') { store.sel = other; hubRecheck(); }
     else if (choice === 'merge') store.sel = mergeSel(store.sel, other);
   }
   // Einträge, die wir selbst angelegt haben, tragen history.state.app. Bei
@@ -1154,13 +1164,25 @@
   function toggleButton(e, size = 'sm') {
     const on = isSel(e.guid);
     const s = size === 'lg' ? 'size-10' : 'size-7';
+    const title = viaHub(e)
+      ? (on ? L('Im Hub aus den Favoriten entfernen', 'Unfavorite in the Hub') : L('Im Hub favorisieren', 'Favorite in the Hub'))
+      : (on ? L('Aus meinem Fahrplan entfernen', 'Remove from my schedule') : L('Zu meinem Fahrplan hinzufügen', 'Add to my schedule'));
     return `<button type="button" data-toggle="${esc(e.guid)}" aria-pressed="${on}"
-      title="${on ? L('Aus meinem Fahrplan entfernen', 'Remove from my schedule') : L('Zu meinem Fahrplan hinzufügen', 'Add to my schedule')}"
+      title="${title}"
       class="${s} no-print grid shrink-0 place-items-center rounded-full border transition-colors ${on
         ? 'border-orange-500 bg-orange-500 text-white hover:bg-orange-600'
         : 'border-slate-300 bg-white/80 text-slate-500 hover:border-orange-500 hover:text-orange-500 dark:border-ink-700 dark:bg-ink-900/80 dark:text-slate-400'}">
       ${icon(on ? 'check' : 'plus', size === 'lg' ? 'size-5' : 'size-4')}</button>`;
   }
+  // Runder Filter-Knopf (Programm-Liste, Mein Fahrplan und Gesamtplan)
+  const pill = (on, attrs, label) => `<button type="button" ${attrs} class="shrink-0 rounded-full border px-3 py-1.5 text-sm font-medium transition-colors ${on
+    ? 'border-orange-500 bg-orange-500 text-white'
+    : 'border-slate-200 text-slate-700 hover:border-slate-300 dark:border-ink-700 dark:text-slate-300'}">${label}</button>`;
+  // „Alle Tage“ und ein Knopf je Tag. current: '' oder der Tag als Text
+  const dayPills = (action, current) => [pill(!current, `data-action="${action}" data-day=""`, L('Alle Tage', 'All days'))]
+    .concat(data.days.map((d) => pill(current === String(d.index), `data-action="${action}" data-day="${d.index}"`,
+      `<span class="sm:hidden">${esc(d.weekday)} ${d.index}</span><span class="hidden sm:inline">${L('Tag', 'Day')} ${d.index} · ${esc(d.short)}</span>`)))
+    .join('');
   // Schildchen am Talk: offen, festgelegt oder Alternative
   function stateLabel(st, cls = 'text-[11px]') {
     const [ic, text, color] = {
@@ -1281,7 +1303,7 @@
             <summary class="${sideItem} cursor-pointer list-none [&::-webkit-details-marker]:hidden">${icon('gear', 'size-[18px]')}<span class="flex-1">${L('Erweitert', 'Advanced')}</span><span class="text-slate-400 transition-transform group-open/adv:rotate-180">${icon('chevron', 'size-4')}</span></summary>
             <div class="ml-[1.4rem] mt-0.5 space-y-0.5 border-l border-slate-200 pl-2 dark:border-ink-800">
               <button type="button" data-action="export" class="${sideItem}">${icon('download', 'size-[18px]')}${L('Export als JSON', 'Export as JSON')}</button>
-              <button type="button" data-action="import" class="${sideItem}">${icon('upload', 'size-[18px]')}${L('Import aus JSON', 'Import from JSON')}</button>
+              <button type="button" data-action="import" class="${sideItem}">${icon('upload', 'size-[18px]')}${L('Import (Hub, App, JSON)', 'Import (Hub, app, JSON)')}</button>
               <button type="button" data-action="ics" class="${sideItem}">${icon('calendar', 'size-[18px]')}${L('In Kalender (.ics)', 'To calendar (.ics)')}</button>
               ${data && Object.keys(store.sel).length ? `<button type="button" data-action="clear" class="${sideItem} !text-red-600 dark:!text-red-400">${icon('trash', 'size-[18px]')}${L('Alle Talks entfernen', 'Remove all talks')}</button>` : ''}
               <button type="button" data-action="reset-device" class="${sideItem} !text-red-600 dark:!text-red-400">${icon('refresh', 'size-[18px]')}${L('Gerät zurücksetzen', 'Reset device')}</button>
@@ -1818,13 +1840,6 @@
     const groupOpts = [...byGroup].sort((a, b) => (b[0] === SELF.slug) - (a[0] === SELF.slug) || a[1].name.localeCompare(b[1].name, LANG, { sensitivity: 'base' })).map(([slug, g]) => [slug, `${g.name} (${g.n})`]);
     const nMore = ['track', 'group', 'room', 'lang'].filter((k) => listState[k]).length;
     const anyFilter = nMore || listState.day || listState.prog || listState.mine || listState.q;
-    const pill = (on, attrs, label) => `<button type="button" ${attrs} class="shrink-0 rounded-full border px-3 py-1.5 text-sm font-medium transition-colors ${on
-      ? 'border-orange-500 bg-orange-500 text-white'
-      : 'border-slate-200 text-slate-700 hover:border-slate-300 dark:border-ink-700 dark:text-slate-300'}">${label}</button>`;
-    const dayPills = [pill(!listState.day, 'data-action="list-day" data-day=""', L('Alle Tage', 'All days'))]
-      .concat(data.days.map((d) => pill(listState.day === String(d.index), `data-action="list-day" data-day="${d.index}"`,
-        `<span class="sm:hidden">${esc(d.weekday)} ${d.index}</span><span class="hidden sm:inline">${L('Tag', 'Day')} ${d.index} · ${esc(d.short)}</span>`)))
-      .join('');
     $('#view').innerHTML = `
       <div id="list-head" class="sticky top-0 z-30 border-b border-slate-200 bg-white/95 backdrop-blur dark:border-ink-800 dark:bg-ink-950/95">
         <div class="px-3 py-3 sm:px-5">
@@ -1839,7 +1854,7 @@
           </button>
         </div>
         <div class="mt-2 flex flex-wrap gap-1.5">
-          ${dayPills}
+          ${dayPills('list-day', listState.day)}
           ${pill(listState.prog === 'main', `data-action="list-prog" data-prog="main" aria-pressed="${listState.prog === 'main'}"`, L('Hauptprogramm', 'Main programme'))}
           ${pill(listState.prog === 'side', `data-action="list-prog" data-prog="side" aria-pressed="${listState.prog === 'side'}"`, L('Weiteres Programm', 'Everything else'))}
           ${pill(listState.mine, 'data-action="list-mine"', `${icon('star', 'size-3.5 inline -mt-0.5')} ${L('Nur meine', 'Mine only')}`)}
@@ -2086,6 +2101,7 @@
   }
   // Alles Beendete, auch ganze Tage, steckt hinter einer einzigen Zeile
   let pastOpen = false;
+  let mineDay = '';           // Tag in „Mein Fahrplan“: '' = alle. Gilt bis zum Wechsel der Ansicht
   const pastFold = (n) => `
       <button type="button" data-action="past" aria-expanded="${pastOpen}" class="no-print mt-6 flex w-full items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-left text-sm font-medium text-slate-600 hover:bg-slate-100 dark:border-ink-800 dark:bg-ink-900 dark:text-slate-300 dark:hover:bg-ink-850">
         ${icon('check', 'size-4 text-slate-400')}<span class="flex-1">${n === 1 ? L('1 beendeter Talk', '1 finished talk') : L(`${n} beendete Talks`, `${n} finished talks`)}</span>
@@ -2100,7 +2116,8 @@
 
     let nPast = 0;
     const folded = pastOpen ? '' : 'hidden print:block';
-    const daySections = data.days.map((d) => {
+    if (mineDay && !data.days.some((d) => String(d.index) === mineDay)) mineDay = '';
+    const daySections = data.days.filter((d) => !mineDay || String(d.index) === mineDay).map((d) => {
       const items = list.filter((e) => e.day === d.index);
       if (!items.length) return '';
       const active = items.filter((e) => !skipped.includes(e));
@@ -2165,10 +2182,10 @@
       <div class="mt-8 rounded-2xl border border-dashed border-slate-300 p-8 text-center dark:border-ink-700">
         <div class="mx-auto grid size-12 place-items-center rounded-full bg-orange-100 text-orange-500 dark:bg-orange-500/15">${icon('star', 'size-6')}</div>
         <h2 class="mt-3 text-lg font-semibold">${L('Noch keine Talks gewählt', 'No talks selected yet')}</h2>
-        <p class="mx-auto mt-1 max-w-md text-sm text-slate-500 dark:text-slate-400">${L(`Tippe im Kalender oder in der Liste auf ${icon('plus', 'size-4 inline')}, um Talks in deinen Fahrplan zu übernehmen. Oder importiere einen gespeicherten Fahrplan.`, `Tap ${icon('plus', 'size-4 inline')} in the calendar or the list to add talks to your schedule. Or import a saved schedule.`)}</p>
+        <p class="mx-auto mt-1 max-w-md text-sm text-slate-500 dark:text-slate-400">${L(`Tippe im Kalender oder in der Liste auf ${icon('plus', 'size-4 inline')}, um Talks in deinen Fahrplan zu übernehmen. Oder importiere deine Favoriten aus dem Hub oder der Fahrplan-App.`, `Tap ${icon('plus', 'size-4 inline')} in the calendar or the list to add talks to your schedule. Or import your favorites from the Hub or the Fahrplan app.`)}</p>
         <div class="mt-4 flex flex-wrap justify-center gap-2">
           <a href="${hashFor({ view: 'kalender', day: route.day })}" class="${btnPrimary}">${icon('calendar', 'size-4')}${L('Zum Kalender', 'To the calendar')}</a>
-          <button type="button" data-action="import" class="${btnSoft}">${icon('upload', 'size-4')}${L('JSON importieren', 'Import JSON')}</button>
+          <button type="button" data-action="import" class="${btnSoft}">${icon('upload', 'size-4')}${L('Favoriten importieren', 'Import favorites')}</button>
         </div>
       </div>`;
 
@@ -2201,11 +2218,12 @@
           <h1 class="mr-auto text-2xl font-bold">${L('Mein Fahrplan', 'My schedule')}</h1>
           ${list.length ? `<a href="${hashFor({ view: 'statistik' })}" class="no-print inline-flex items-center gap-1.5 text-sm font-medium text-orange-600 underline underline-offset-2 dark:text-orange-400">${icon('chart', 'size-4')}${L('Statistik', 'Statistics')}</a>` : ''}
         </div>
-        ${list.length ? `<div class="mt-3">${renderNowCard(false)}</div>` : ''}
+        ${list.length ? `<div class="no-print mt-3 flex flex-wrap gap-1.5">${dayPills('mine-day', mineDay)}</div>
+        <div class="mt-3">${renderNowCard(false)}</div>` : ''}
         ${othersCard()}
         ${appWelcome()}
         ${changedBox()}${whichBox}${missBox}
-        ${list.length ? (nPast ? pastFold(nPast) : '') + daySections : empty}
+        ${list.length ? (nPast ? pastFold(nPast) : '') + (daySections || `<p class="mt-6 text-center text-slate-500">${L('Keine Talks an diesem Tag.', 'No talks on this day.')}</p>`) : empty}
       </div>`;
   }
   function gapRow(ic, html, cls) {
@@ -2743,11 +2761,13 @@
     detailOpen = !!e;
     markStyle.textContent = !e && markGuid ? `#view [data-open="${CSS.escape(markGuid)}"] { background-image: linear-gradient(rgb(14 165 233 / .09), rgb(14 165 233 / .09)); }` : '';
   }
+  let modalGuid = null;
   function renderModal() {
     const root = $('#modal-root');
+    const top = root.querySelector('.sheet-max .overflow-y-auto')?.scrollTop || 0;
     const e = route.e && data ? (data.byGuid[route.e] || data.byCode[route.e]) : null;
     renderMark(e);
-    if (!e) { root.innerHTML = ''; document.body.style.overflow = ''; return; }
+    if (!e) { modalGuid = null; root.innerHTML = ''; document.body.style.overflow = ''; return; }
     const sel = isSel(e.guid);
     const w = win(e);
     const states = sel ? myStates() : {};
@@ -2876,6 +2896,9 @@
         </div>
       </div>`;
     document.body.style.overflow = 'hidden';
+    // Neu gezeichnet, aber derselbe Talk: an der gelesenen Stelle bleiben
+    if (modalGuid === e.guid) { const box = root.querySelector('.sheet-max .overflow-y-auto'); if (box) box.scrollTop = top; }
+    modalGuid = e.guid;
   }
 
   // Uhrzeit aus einem <input type="time"> auf den Talk beziehen (auch über Mitternacht)
@@ -2973,16 +2996,207 @@
     go({ view: 'mein' });
     render();
   }
-  function doImport() { const inp = $('#import-file'); inp.value = ''; inp.click(); }
+  // Favoriten aus dem Hub (iCal) oder der Fahrplan-App (JSON mit „lectures“).
+  // Zuordnung über die GUID. Sonst über die Zahl im Slug (40c3-<id>-…), aber nur wenn
+  // auch Beginn oder Titel passen. Nie über den ganzen Slug: Der ändert sich.
+  function matchFavorites(items) {
+    const norm = (t) => String(t || '').trim().toLowerCase();
+    const sel = {}, unmatched = [];
+    for (const it of items) {
+      let e = data.byGuid[norm(it.guid)];
+      if (!e) {
+        const m = /(?:^|\/)\d+c3-(\d+)-/i.exec(it.ref || '');
+        const x = m && data.byId[m[1]];
+        if (x && (x.start === it.start || (norm(it.title) && norm(x.title) === norm(it.title)))) e = x;
+      }
+      if (e) sel[e.code] = snapshot(e);
+      else unmatched.push(String(it.title || it.guid || L('Ohne Titel', 'Untitled')));
+    }
+    return { sel, unmatched };
+  }
+  async function applyFavorites({ sel, unmatched }, unreadable = 0) {
+    const codes = Object.keys(sel);
+    if (!codes.length) { toast(L('Keine passenden Talks gefunden – dein Plan bleibt unverändert', 'No matching talks found – your plan is unchanged'), 'error'); return; }
+    const existing = Object.keys(store.sel).length;
+    const fresh = codes.filter((c) => !store.sel[c]).length;
+    const mode = await askChoice(L('Favoriten importieren', 'Import favorites'), `
+      <ul class="list-disc space-y-1 pl-5">
+        <li>${L(`${codes.length} Talks gefunden`, `${codes.length} talks matched`)}</li>
+        <li>${L(`${codes.length - fresh} davon schon in deinem Plan`, `${codes.length - fresh} of them already in your plan`)}</li>
+        ${unmatched.length ? `<li>${L(`${unmatched.length} nicht im Fahrplan gefunden:`, `${unmatched.length} not found in the schedule:`)}
+          <ul class="list-disc pl-5">${unmatched.map((t) => `<li>${esc(t)}</li>`).join('')}</ul>
+          ${L('Seite gerade erst geöffnet? Dann lädt der Fahrplan vielleicht noch. Importiere in einer Minute einfach noch einmal.', 'Just opened this page? The schedule may still be loading. Simply import again in a minute.')}</li>` : ''}
+        ${unreadable ? `<li>${L(`${unreadable} Einträge nicht lesbar`, `${unreadable} entries could not be read`)}</li>` : ''}
+      </ul>
+      ${existing ? `<p class="mt-3">${L('Zusammenführen ergänzt nur fehlende Talks, deine Notizen und Zeiten bleiben. Ersetzen entfernt deinen bisherigen Plan.', 'Merge only adds missing talks and keeps your notes and times. Replace removes your current plan.')}</p>` : ''}`,
+    existing
+      ? [{ id: 'merge', label: L('Zusammenführen', 'Merge'), primary: true }, { id: 'replace', label: L('Ersetzen', 'Replace') }, { id: null, label: L('Abbrechen', 'Cancel') }]
+      : [{ id: 'merge', label: L('Importieren', 'Import'), primary: true }, { id: null, label: L('Abbrechen', 'Cancel') }]);
+    if (!mode) return;
+    // Der Fahrplan kann sich neu geladen haben, während der Dialog offen war
+    remapSel(sel, null);
+    const added = Object.keys(sel).filter((c) => !store.sel[c]).length;
+    if (mode === 'merge' && !added) { toast(L('Alle Talks sind schon in deinem Plan', 'All talks are already in your plan')); return; }
+    store.sel = mode === 'merge' ? Object.assign({}, sel, store.sel) : sel;
+    save();
+    const n = mode === 'merge' ? added : Object.keys(sel).length;
+    toast(L(`${n} Talks importiert`, `${n} talks imported`));
+    go({ view: 'mein' });
+    render();
+  }
+  // ---- Hub-Favoriten laufend übernehmen ----
+  // Der persönliche iCal-Link bleibt auf diesem Gerät. Eigener Schlüssel, den nur
+  // Verbinden und Trennen schreiben: save() in einem zweiten Tab würde ihn sonst
+  // löschen oder zurückholen. meta.hubGuids merkt sich die zuletzt gesehenen Favoriten.
+  // Übernommen wird nur der Unterschied dazu, so bleiben von Hand geänderte Talks, wie sie sind.
+  const HUB_KEY = KEY_PREFIX + 'hub';
+  const hubUrl = () => { try { return localStorage.getItem(HUB_KEY) || ''; } catch (e) { return ''; } };
+  const hubGuids = () => (Array.isArray(store.meta.hubGuids) ? store.meta.hubGuids : []);
+  // Plan durch einen anderen Stand ersetzt: Favoriten, die darin fehlen, gelten wieder
+  // als neu und kommen beim nächsten Laden zurück.
+  function hubRecheck() { if (hubUrl()) store.meta.hubGuids = hubGuids().filter(isSel); }
+  // Sind Plan und Hub gleich, führt der Knopf in den Hub. Sonst gleicht er nur hier an.
+  function viaHub(e) {
+    return !DEMO && !!hubUrl() && !!e.url && hubGuids().includes(e.guid) === !!store.sel[e.code];
+  }
+  function cleanHubUrl(text) {
+    const u = String(text).trim().replace(/^webcal:/i, 'https:').replace(/([^:])\/{2,}/g, '$1/');
+    return /^https:\/\/api\.events\.ccc\.de\/congress\/2026\/ical\/events\/favorites\/[^\s?#]+$/.test(u) ? u : null;
+  }
+  async function fetchHub(url) {
+    const res = await fetch(url, { cache: 'no-store', signal: AbortSignal.timeout(LOAD_MS) });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const text = (await res.text()).trim();
+    if (!/^BEGIN:VCALENDAR/.test(text) || !/END:VCALENDAR$/.test(text)) throw new Error('Unbekanntes Format');
+    const items = parseIcal(text);
+    return { items, unreadable: (text.match(/^BEGIN:VEVENT\r?$/gm) || []).length - items.length };
+  }
+  function applyHub({ items, unreadable }) {
+    const known = hubGuids();
+    store.meta.hubAt = Date.now();
+    // Plötzlich ganz leer? Eher ein Fehler im Hub. Nichts entfernen.
+    if (!items.length && known.length) { save(); return { added: 0, removed: 0, waiting: 0 }; }
+    const { sel, unmatched } = matchFavorites(items.map((e) => ({ guid: e.guid, title: e.title, start: e.start, ref: e.url })));
+    const now = new Set(Object.keys(sel).map((c) => data.byCode[c].guid));
+    const listed = new Set(items.map((e) => e.guid));
+    let added = 0, removed = 0;
+    for (const c of Object.keys(sel)) {
+      if (known.includes(data.byCode[c].guid) || store.sel[c]) continue;
+      store.sel[c] = sel[c];
+      added++;
+    }
+    for (const g of known) {
+      if (now.has(g)) continue;
+      if (listed.has(g) || unreadable) { now.add(g); continue; }   // noch da, nur gerade nicht zuzuordnen
+      const e = data.byGuid[g], s = e && store.sel[e.code];
+      if (!e) { now.add(g); continue; }   // Fahrplan kennt ihn gerade nicht: später entfernen
+      // Eigene Notiz, Zeiten oder Entscheidung? Dann bleibt der Talk im Plan
+      if (!s || (s.note || '').trim() || s.pick || s.skip || win(e).partial) continue;
+      delete store.sel[e.code];
+      store.meta.hubGone = [...new Set([...(store.meta.hubGone || []), e.code])];
+      removed++;
+    }
+    const changed = JSON.stringify([...now].sort()) !== JSON.stringify([...known].sort());
+    store.meta.hubGuids = [...now];
+    save();
+    if (added || removed || changed) {
+      // Beim Tippen nicht neu zeichnen, sonst verliert das Feld den Fokus
+      if (document.activeElement && document.activeElement.matches('#view input, #modal-root textarea, #modal-root input')) document.addEventListener('focusout', () => setTimeout(render), { once: true });
+      else render();
+    }
+    return { added, removed, waiting: unmatched.length };
+  }
+  let hubBusy = false, hubAgain = false, hubTriedAt = 0;
+  async function refreshHub() {
+    const url = hubUrl();
+    if (DEMO || !ready || !url || !data || !navigator.onLine) return;
+    if (hubBusy) { hubAgain = true; return; }
+    hubBusy = true;
+    hubTriedAt = Date.now();
+    try {
+      const got = await fetchHub(url);
+      await pullStore();   // ein anderer Tab kann inzwischen gespeichert haben
+      if (hubUrl() === url && !resetting) {
+        const { added, removed } = applyHub(got);
+        if (added || removed) toast(L(`Aus dem Hub: ${added} neu, ${removed} entfernt`, `From the Hub: ${added} added, ${removed} removed`));
+      }
+    } catch (e) { /* Hub nicht erreichbar: Plan bleibt, nächster Versuch folgt */ }
+    hubBusy = false;
+    if (hubAgain) { hubAgain = false; refreshHub(); }
+  }
+  // Zurück auf der Seite, z. B. aus dem Hub
+  function hubOnReturn() {
+    if (document.visibilityState === 'visible' && Date.now() - hubTriedAt > 10 * 1000) refreshHub();
+  }
+  async function connectHub(text) {
+    const url = cleanHubUrl(text);
+    if (!url) { toast(L('Das ist kein Favoriten-Link aus dem Hub', 'This is not a favorites link from the Hub'), 'error'); return; }
+    if (DEMO) { toast(L('In der Demo nicht möglich', 'Not available in the demo'), 'warn'); return; }
+    toast(L('Lade Favoriten …', 'Loading favorites …'));
+    let got;
+    try { got = await fetchHub(url); } catch (e) {
+      toast(L('Der Link lässt sich nicht laden – nichts geändert', 'The link could not be loaded – nothing changed'), 'error');
+      return;
+    }
+    try { localStorage.setItem(HUB_KEY, url); } catch (e) {
+      toast(L('Der Link lässt sich auf diesem Gerät nicht speichern', 'The link cannot be stored on this device'), 'error');
+      return;
+    }
+    await pullStore();
+    store.meta.hubGuids = [];
+    const { added, waiting } = applyHub(got);
+    render();
+    toast(L(`Hub verbunden: ${added} Talks neu`, `Hub connected: ${added} talks added`)
+      + (waiting ? L(`, ${waiting} folgen, sobald der Fahrplan geladen ist`, `, ${waiting} follow once the schedule has loaded`) : ''));
+    go({ view: 'mein' });
+  }
+  function disconnectHub() {
+    try { localStorage.removeItem(HUB_KEY); } catch (e) { /* gesperrt */ }
+    delete store.meta.hubGuids;
+    delete store.meta.hubAt;
+    save();
+    render();
+    toast(L('Hub getrennt – dein Plan bleibt', 'Hub disconnected – your plan stays'));
+  }
+  // Format am Inhalt erkennen, nicht an der Dateiendung
+  async function importText(text, sourceLabel) {
+    text = String(text || '').replace(/^\uFEFF/, '').trim();
+    if (/^(https?|webcal):\/\/\S+$/i.test(text)) return connectHub(text);
+    if (/^BEGIN:VCALENDAR/i.test(text)) {
+      const items = parseIcal(text);
+      const total = (text.match(/^BEGIN:VEVENT\r?$/gm) || []).length;
+      return applyFavorites(matchFavorites(items.map((e) => ({ guid: e.guid, title: e.title, start: e.start, ref: e.url }))), total - items.length);
+    }
+    let obj;
+    try { obj = JSON.parse(text); } catch (err) {
+      toast(L('Das ist weder iCal noch gültiges JSON', 'This is neither iCal nor valid JSON'), 'error');
+      return;
+    }
+    if (obj && Array.isArray(obj.lectures)) {
+      return applyFavorites(matchFavorites(obj.lectures.filter((x) => x && typeof x === 'object')
+        .map((x) => ({ guid: x.lecture_id, title: x.title, start: Date.parse(x.starts_at), ref: x.slug }))));
+    }
+    return applyImport(parseImport(obj), sourceLabel);
+  }
+  async function doImport() {
+    lastDialogValue = '';
+    const c = await askChoice(L('Importieren', 'Import'), `
+      ${L('Wähle eine Datei oder füge ihren Inhalt ein: Favoriten aus dem <b>Hub</b> (.ics), Export der <b>Fahrplan-App</b> (JSON) oder ein <b>JSON-Export</b> dieser Seite.', 'Choose a file or paste its content: favorites from the <b>Hub</b> (.ics), an export from the <b>Fahrplan app</b> (JSON) or a <b>JSON export</b> from this site.')}
+      <p class="mt-2">${hubUrl()
+        ? L(`<b>Hub verbunden</b>${store.meta.hubAt ? `, zuletzt geladen ${hm(store.meta.hubAt)}` : ''}. Deine Favoriten kommen automatisch in deinen Plan.`, `<b>Hub connected</b>${store.meta.hubAt ? `, last loaded ${hm(store.meta.hubAt)}` : ''}. Your favorites are added to your plan automatically.`)
+        : L('Oder füge deinen <b>Favoriten-Link</b> (iCal) aus dem Hub ein: Dann folgt dein Plan deinen Favoriten.', 'Or paste your <b>favorites link</b> (iCal) from the Hub: your plan then follows your favorites.')}</p>
+      <textarea data-dlg-input data-multiline rows="5" class="${inputCls} mt-3 font-mono text-xs" aria-label="${L('Inhalt einfügen', 'Paste content')}" placeholder="https://api.events.ccc.de/…" autocomplete="off" autocapitalize="off" spellcheck="false"></textarea>`,
+    [{ id: 'file', label: L('Datei wählen', 'Choose file'), primary: true }, { id: 'text', label: L('Text oder Link übernehmen', 'Use text or link') }, ...(hubUrl() ? [{ id: 'hub-off', label: L('Hub trennen', 'Disconnect Hub') }] : []), { id: null, label: L('Abbrechen', 'Cancel') }]);
+    if (c === 'file') { const inp = $('#import-file'); inp.value = ''; inp.click(); }
+    if (c === 'hub-off') disconnectHub();
+    if (c === 'text') await importText(lastDialogValue, L('im Text', 'in the text'));
+  }
   $('#import-file').addEventListener('change', async (ev) => {
     const file = ev.target.files && ev.target.files[0];
     if (!file) return;
-    try {
-      const obj = JSON.parse(await file.text());
-      await applyImport(parseImport(obj), L('in der Datei', 'in the file'));
-    } catch (err) {
-      toast(L('Die Datei ist kein gültiges JSON', 'The file is not valid JSON'), 'error');
-    }
+    let text;
+    try { text = await file.text(); } catch (err) { toast(L('Die Datei ist nicht lesbar', 'The file could not be read'), 'error'); return; }
+    await importText(text, L('in der Datei', 'in the file'));
   });
 
   // Teilen: die Adresse IST der Fahrplan (#/mein?t=CODE~komme~gehe~notiz,…)
@@ -3263,6 +3477,7 @@
     for (const g of gs.list) g.ignoreOwn = Math.max(g.ignoreOwn || 0, gs.me.base || 0, (g.lastSave && g.lastSave.created_at) || 0, ((g.members || {})[g.mePk] || {}).created_at || 0);
     gs.me = { name: dev.name || gs.me.name, base: master ? dev.t : 0, baseP: master ? encodeSel(store.sel) : null, syncedKey: selKey(store.sel) };
     if (c === 'merge') { store.sel = mergeSel(local, store.sel); withDur(); }   // zählt als Änderung hier und wird geteilt
+    if (master) hubRecheck();
     for (const x of dev.list) {
       const have = gs.list.find((g) => g.skHex === x.g);
       if (have) Object.assign(have, have.meSk === x.me ? null : { ignoreOwn: 0 }, { meSk: x.me, mePk: null, name: x.name, label: have.label || x.label, sharedKey: null, members: {} });
@@ -3277,6 +3492,7 @@
     for (const g of gs.list) if (g.meSk && !g.mePk) g.mePk = await G.keyFromSecret(g.meSk);
     saveGroups();
     await loadAll(true);
+    hubRecheck(); save(); refreshHub();   // der geteilte Plan kann ohne die Favoriten sein
     for (const g of gs.list) {
       const own = g.members && g.members[g.mePk];
       if (!g.name && own && own.name) g.name = own.name;
@@ -3494,7 +3710,11 @@
     for (const c of codes) {
       const inBase = c in base, inMine = c in mine;
       if (inMine && (!inBase || !same(base[c], mine[c], c))) out[c] = mine[c];      // hier hinzugefügt/geändert
-      else if (inBase && !inMine) delete out[c];                                // hier entfernt
+      else if (inBase && !inMine) {                                             // hier entfernt
+        // Vom Hub-Abgleich entfernt, aber auf dem anderen Gerät inzwischen bearbeitet: behalten
+        if ((store.meta.hubGone || []).includes(c) && c in theirs && !same(base[c], theirs[c], c)) continue;
+        delete out[c];
+      }
     }
     return out;
   }
@@ -3849,6 +4069,7 @@
   // ---------------------------------------------------------------- Gesamtplan
   const gpOpen = new Set();   // aufgeklappte Personen in „Wer ist wo“
   const gpAll = new Set();    // … davon mit allen weiteren Talks statt nur zwei
+  let gpDay = '';             // Tag im Gesamtplan: '' = alle. Nur bis zum Neuladen
   let gpScope = 'all';        // welche Gruppe im Gesamtplan: 'all' oder die id einer Gruppe
   const personEvents = (p) => Object.keys(p.sel).map((c) => data.byCode[c]).filter(Boolean)
     .map((e) => ({ e, w: winOf(e, p.sel[e.code]), st: statesOf(p.sel)[e.guid].st })).sort((a, b) => a.w.from - b.w.from);
@@ -3951,6 +4172,15 @@
     const all = [...codes].map((c) => data.byCode[c]).filter(Boolean)
       .filter((e) => !commonOnly || shown.every((p) => p.sel[e.code]))
       .sort((a, b) => a.start - b.start);
+    // Filter ganz oben. Gelten nur für die Talk-Liste, nicht für „Wer ist wo“
+    const hidePast = !!store.settings.gpHidePast;
+    if (gpDay && !data.days.some((d) => String(d.index) === gpDay)) gpDay = '';
+    const visible = all.filter((e) => !(hidePast && e.end <= t) && (!gpDay || String(e.day) === gpDay));
+    const topBar = `
+      <div class="no-print mt-3 flex flex-wrap gap-1.5">
+        ${dayPills('gp-day', gpDay)}
+        ${pill(hidePast, `data-action="gp-past" aria-pressed="${hidePast}"`, L('Vergangene ausblenden', 'Hide past'))}
+      </div>`;
     const filterBar = `
       <div class="no-print mt-4 flex flex-wrap items-center gap-1.5">
         <span class="mr-1 text-xs font-medium text-slate-500 dark:text-slate-400">${icon('filter', 'size-3.5 inline')} ${L('Personen', 'People')}:</span>
@@ -3967,7 +4197,7 @@
           <input type="checkbox" data-action="gp-common" ${store.settings.gpCommon ? 'checked' : ''} ${shown.length < 2 ? 'disabled' : ''} class="size-3.5 accent-violet-500"> ${L('Nur gemeinsame Talks', 'Shared talks only')}</label>` : ''}
       </div>`;
     const days = data.days.map((d) => {
-      const items = all.filter((e) => e.day === d.index);
+      const items = visible.filter((e) => e.day === d.index);
       if (!items.length) return '';
       return `
         <section class="mt-6">
@@ -4008,13 +4238,14 @@
               class="inline-flex shrink-0 items-center gap-1.5 rounded-md px-3 py-1.5 text-sm font-medium transition-colors ${on ? 'bg-white text-slate-900 shadow-sm dark:bg-ink-700 dark:text-white' : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'}">${x.g ? groupDot(x.g) : ''}${esc(x.label)}</button>`;
           }).join('')}
         </div>` : ''}
+        ${topBar}
         ${renderGroupCard(true)}
         ${filterBar}
         <div class="mt-2 rounded-xl border border-slate-200 bg-white px-3 dark:border-ink-800 dark:bg-ink-900">
           <ul class="divide-y divide-slate-100 dark:divide-ink-850">${where || `<li class="py-3 text-sm text-slate-500">${L('Niemand ausgewählt – tippe oben auf einen Namen.', 'Nobody selected – tap a name above.')}</li>`}</ul>
         </div>
         ${people.length < 2 ? `<p class="mt-4 text-sm text-slate-500 dark:text-slate-400">${scopeG || gpScope !== 'all' ? L('Noch niemand sonst in dieser Gruppe. Lade jemanden ein – sobald die Person ihren Plan teilt, erscheint sie hier.', 'Nobody else in this group yet. Invite someone – once they share their plan, they show up here.') : L('Noch niemand sonst in deinen Gruppen. Lade jemanden ein – sobald die Person ihren Plan teilt, erscheint sie hier.', 'Nobody else in your groups yet. Invite someone – once they share their plan, they show up here.')}</p>` : ''}
-        ${days || `<p class="mt-6 text-center text-slate-500">${commonOnly ? L('Keine Talks, die alle Ausgewählten gemeinsam besuchen.', 'No talks that everyone selected attends together.') : shown.length ? L('Noch keine Talks geplant.', 'No talks planned yet.') : L('Niemand ausgewählt.', 'Nobody selected.')}</p>`}
+        ${days || `<p class="mt-6 text-center text-slate-500">${all.length ? L('Keine Talks für diese Filter.', 'No talks match these filters.') : commonOnly ? L('Keine Talks, die alle Ausgewählten gemeinsam besuchen.', 'No talks that everyone selected attends together.') : shown.length ? L('Noch keine Talks geplant.', 'No talks planned yet.') : L('Niemand ausgewählt.', 'Nobody selected.')}</p>`}
       </div>`;
   }
 
@@ -4091,7 +4322,7 @@
       const input = root.querySelector('[data-dlg-input]');
       if (input) {
         input.focus({ preventScroll: true }); input.select();
-        input.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') { ev.preventDefault(); root.querySelector('[data-dlg="0"]')?.click(); } });
+        input.addEventListener('keydown', (ev) => { if (ev.key === 'Enter' && !input.hasAttribute('data-multiline')) { ev.preventDefault(); root.querySelector('[data-dlg="0"]')?.click(); } });
       } else root.querySelector('[data-dlg="0"]')?.focus();
     });
   }
@@ -4131,7 +4362,7 @@
       <p>The <b>Live Schedule</b> (bottom left on the phone) shows only what is on now and what is up next, with all the options you saved for that time. <b>“Pick this one”</b> settles it and hides the alternatives (<b>“Undo pick”</b> brings them back), <b>“Skip”</b> drops the slot. Skipped talks stay saved, and <b>“Go after all”</b> brings them back.</p>
       <p>If the app knows which room you are in, it also tells you <b>when to leave</b>. In a group, tap a name at the top to see the same view for that person.</p>`],
     ['mein', 'star', 'My schedule', `
-      <p><b>My schedule</b> shows only your talks, sorted by day, with room and times. Finished talks and past days are folded away; tap <b>“… finished talks”</b> to see them. At the top you see what is <b>on now</b> and <b>up next</b>; the <b>Live Schedule</b> shows all options for it.</p>
+      <p><b>My schedule</b> shows only your talks, sorted by day, with room and times. Finished talks and past days are folded away; tap <b>“… finished talks”</b> to see them. At the top you can choose a single <b>day</b>. Below that you see what is <b>on now</b> and <b>up next</b>; the <b>Live Schedule</b> shows all options for it.</p>
       <p>Talks at the same time are grouped into one block. <b>“Pick this one”</b> settles it, now or later. The others are kept as <b>alternatives</b>, so you can switch at any time, for example when the room is full. Breaks, walks and statistics follow your pick.</p>
       <p>Between two talks you see the estimated walk. <b>“tight!”</b> means the break is barely enough for it, or too short.</p>`],
     ['karte', 'map', 'Map', `
@@ -4158,7 +4389,7 @@
         <li>Your plan is <b>shared automatically</b> a few seconds after each change. A quiet “shared 11:42” shows at the top.</li>
         <li>The others’ plans arrive <b>every minute on their own</b> while the page is open. When someone changes something, a short notice appears.</li>
         <li>Each person can change <b>only their own plan</b>, so there are no conflicts.</li>
-        <li>The <b>group plan</b> shows who is where right now and who attends which talks. Tap people to <b>show or hide</b> them, and “Shared talks only” shows where you are together. <b>“maybe”</b> means the person has saved the talk but not settled on it.</li>
+        <li>The <b>group plan</b> shows who is where right now and who attends which talks. Tap people to <b>show or hide</b> them, and “Shared talks only” shows where you are together. At the top you choose a <b>day</b>, and <b>Hide past</b> leaves out talks that are over. <b>“maybe”</b> means the person has saved the talk but not settled on it.</li>
         <li><b>“Where are the others?”</b> in My schedule unfolds the same at a glance: who is where now and what is next. Tap a person for more talks.</li>
         <li>In the calendar and the list, the others’ <b>initials</b> appear right on the talk.</li>
         <li>Plans travel <b>encrypted</b> via public Nostr relays. Anyone with the invite link can read all plans of the group, so only share it with people you trust.</li>
@@ -4179,7 +4410,9 @@
       <p>Missing something? Under “Advanced” you see the version, the age of the schedule, the number of events and the last sync of this device.</p>`],
     ['daten', 'download', 'Export, import, calendar', `
       <ul>
-        <li><b>Export as JSON</b> saves your plan as a file, <b>Import from JSON</b> loads it again, replacing or merging.</li>
+        <li><b>Export as JSON</b> saves your plan as a file, <b>Import</b> loads it again, replacing or merging.</li>
+        <li><b>Import</b> also reads your favorites from the <b>Hub</b> (.ics file) and the <b>Fahrplan app</b> (JSON export), as a file or pasted text. You see a preview first. Merging only adds missing talks. The file is read on your device and not uploaded; the resulting plan syncs with your group as usual.</li>
+        <li><b>Connect the Hub:</b> paste your favorites link (iCal) from the Hub under <b>Import</b>. Your plan then follows your favorites while this page is open, and the round button opens the talk in the Hub so you can favorite it there. If plan and Hub differ, the button only changes your plan here. Talks with your own note, times or decision stay when you unfavorite them. The link is stored only on this device; anyone who has it can read your favorites.</li>
         <li><b>To calendar (.ics)</b> puts your talks into your phone or computer calendar, with your arrive/leave times. Alternatives are left out; open options are marked as tentative.</li>
         <li><b>Remove all talks</b> empties your plan; group and settings stay. All of this is in the menu under <b>Advanced</b>.</li>
         <li><b>Reset device</b> (menu, under “Advanced”) deletes everything <b>on this device</b>: selection, group, name, settings. Type “reset” to confirm. Your other devices and the group stay unchanged.</li>
@@ -4219,7 +4452,7 @@
         <p>Der <b>Live-Fahrplan</b> (auf dem Handy unten links) zeigt nur, was jetzt läuft und was als Nächstes kommt, mit allen Optionen, die du dir für die Zeit gemerkt hast. Mit <b>„Diesen nehmen“</b> legst du dich fest, die Alternativen sind dann ausgeblendet (<b>„Wieder offen lassen“</b> holt sie zurück). Mit <b>„Überspringen“</b> lässt du die Zeit aus. Übersprungene Talks bleiben gemerkt, <b>„Doch hingehen“</b> holt sie zurück.</p>
         <p>Weiß die App, in welchem Raum du bist, steht dort auch, <b>wann du losgehen musst</b>. In einer Gruppe tippst du oben auf einen Namen und siehst dieselbe Ansicht für diese Person.</p>`],
       ['mein', 'star', 'Mein Fahrplan', `
-        <p>Unter <b>Mein Fahrplan</b> stehen nur deine Talks, nach Tagen sortiert, mit Raum und Zeiten. Beendete Talks und vergangene Tage sind zugeklappt, ein Tipp auf <b>„… beendete Talks“</b> zeigt sie. Oben steht, was <b>gerade läuft</b> und was <b>als Nächstes</b> kommt; alle Optionen dafür zeigt der <b>Live-Fahrplan</b>.</p>
+        <p>Unter <b>Mein Fahrplan</b> stehen nur deine Talks, nach Tagen sortiert, mit Raum und Zeiten. Beendete Talks und vergangene Tage sind zugeklappt, ein Tipp auf <b>„… beendete Talks“</b> zeigt sie. Ganz oben kannst du einen einzelnen <b>Tag</b> wählen. Darunter steht, was <b>gerade läuft</b> und was <b>als Nächstes</b> kommt; alle Optionen dafür zeigt der <b>Live-Fahrplan</b>.</p>
         <p>Talks zur selben Zeit stehen zusammen in einem Block. Mit <b>„Diesen nehmen“</b> legst du dich fest, jetzt oder später. Die anderen bleiben als <b>Alternativen</b> erhalten. So kannst du jederzeit wechseln, zum Beispiel wenn der Saal voll ist. Pausen, Wege und Statistik richten sich nach deiner Wahl.</p>
         <p>Zwischen zwei Talks steht der geschätzte Weg. <b>„knapp!“</b> heißt: Die Pause reicht dafür gerade so oder nicht.</p>`],
       ['karte', 'map', 'Karte', `
@@ -4246,7 +4479,7 @@
           <li>Dein Plan wird <b>automatisch geteilt</b>, ein paar Sekunden nach jeder Änderung. Oben steht dann leise „geteilt 11:42“.</li>
           <li>Die Pläne der anderen kommen <b>jede Minute von selbst</b>, solange die Seite offen ist. Ändert jemand etwas, erscheint ein kurzer Hinweis.</li>
           <li>Jede Person kann <b>nur ihren eigenen Plan</b> ändern. Konflikte gibt es deshalb nicht.</li>
-          <li>Im <b>Gesamtplan</b> siehst du, wer gerade wo ist und wer welche Talks besucht. Personen lassen sich per Tippen <b>ein- und ausblenden</b>, und „Nur gemeinsame Talks“ zeigt, wo ihr zusammen seid. <b>„vielleicht“</b> heißt: gemerkt, aber nicht festgelegt.</li>
+          <li>Im <b>Gesamtplan</b> siehst du, wer gerade wo ist und wer welche Talks besucht. Personen lassen sich per Tippen <b>ein- und ausblenden</b>, und „Nur gemeinsame Talks“ zeigt, wo ihr zusammen seid. Ganz oben wählst du einen <b>Tag</b>, und <b>Vergangene ausblenden</b> lässt Talks weg, die vorbei sind. <b>„vielleicht“</b> heißt: gemerkt, aber nicht festgelegt.</li>
           <li><b>„Wo sind die anderen?“</b> in „Mein Fahrplan“ klappt dasselbe auf: wer gerade wo ist und was als Nächstes kommt. Person antippen zeigt weitere Talks.</li>
           <li>Im Kalender und in der Liste stehen die <b>Kürzel</b> der anderen direkt am Talk.</li>
           <li>Die Pläne laufen <b>verschlüsselt</b> über öffentliche Nostr-Relays. Wer den Einladungslink hat, kann alle Pläne der Gruppe lesen, also nur an Vertraute weitergeben.</li>
@@ -4267,7 +4500,9 @@
         <p>Fehlt etwas? Unter „Erweitert“ siehst du Version, Fahrplan-Stand, Anzahl der Events und den letzten Abgleich dieses Geräts.</p>`],
       ['daten', 'download', 'Export, Import, Kalender', `
         <ul>
-          <li><b>Export als JSON</b> speichert deinen Plan als Datei, <b>Import aus JSON</b> lädt ihn wieder, als Ersatz oder zusammengeführt.</li>
+          <li><b>Export als JSON</b> speichert deinen Plan als Datei, <b>Import</b> lädt ihn wieder, als Ersatz oder zusammengeführt.</li>
+          <li><b>Import</b> liest auch deine Favoriten aus dem <b>Hub</b> (.ics-Datei) und der <b>Fahrplan-App</b> (JSON-Export), als Datei oder eingefügten Text. Vorher siehst du eine Vorschau. Zusammenführen ergänzt nur fehlende Talks. Die Datei wird auf deinem Gerät gelesen und nicht hochgeladen, der fertige Plan wird wie gewohnt mit deiner Gruppe abgeglichen.</li>
+          <li><b>Hub verbinden:</b> Füge unter <b>Import</b> deinen Favoriten-Link (iCal) aus dem Hub ein. Dein Plan folgt dann deinen Favoriten, solange die Seite offen ist, und der runde Knopf öffnet den Talk im Hub, damit du ihn dort favorisierst. Unterscheiden sich Plan und Hub, ändert der Knopf nur deinen Plan hier. Talks mit eigener Notiz, Zeit oder Entscheidung bleiben, wenn du sie im Hub entfernst. Der Link liegt nur auf diesem Gerät. Wer ihn hat, kann deine Favoriten lesen.</li>
           <li><b>In Kalender (.ics)</b> legt deine Talks in deinen Handy- oder Computer-Kalender, mit deinen Komme/Gehe-Zeiten. Alternativen fehlen darin, offene Optionen sind als vorläufig markiert.</li>
           <li><b>Alle Talks entfernen</b> leert deinen Plan, Gruppe und Einstellungen bleiben. Du findest alles im Menü unter <b>Erweitert</b>.</li>
           <li><b>Gerät zurücksetzen</b> (Menü, unter „Erweitert“) löscht alles <b>auf diesem Gerät</b>: Auswahl, Gruppe, Name, Einstellungen. Zum Bestätigen „reset“ eingeben. Deine anderen Geräte und die Gruppe bleiben unverändert.</li>
@@ -4376,7 +4611,7 @@
     const main = $('#main');
     const keep = main.scrollTop;
     // Beim Wechsel der Ansicht startet alles rund um die Gruppe wieder zugeklappt
-    if (route.view !== foldView) { foldView = route.view; listCompact = false; groupCardOpen = othersOpen = false; pastOpen = false; gpOpen.clear(); gpAll.clear(); }
+    if (route.view !== foldView) { foldView = route.view; listCompact = false; groupCardOpen = othersOpen = false; pastOpen = false; mineDay = ''; gpOpen.clear(); gpAll.clear(); }
     if (route.view === 'kalender') renderCalendar(opts);
     else if (route.view === 'live') renderLive();
     else if (route.view === 'liste') renderList();
@@ -4480,6 +4715,15 @@
     },
     'gp-where': (t) => { const pk = t.dataset.pk; if (gpOpen.has(pk)) { gpOpen.delete(pk); gpAll.delete(pk); } else gpOpen.add(pk); render(); },
     'gp-more': (t) => { const pk = t.dataset.pk; gpAll.has(pk) ? gpAll.delete(pk) : gpAll.add(pk); render(); },
+    // Ein vergangener Tag ist gleich aufgeklappt, sonst bliebe er leer
+    'mine-day': (t) => {
+      mineDay = t.dataset.day;
+      const d = data.days.find((x) => String(x.index) === mineDay);
+      pastOpen = !!d && d.end <= now();
+      render({ scroll: true });
+    },
+    'gp-day': (t) => { gpDay = t.dataset.day; render(); },
+    'gp-past': () => { store.settings.gpHidePast = !store.settings.gpHidePast; save(); render(); },
     'gp-all': () => { store.settings.gpHidden = []; save(); render(); },
     clear: async () => {
       actions['close-menu']();
@@ -4607,7 +4851,10 @@
     if (Date.now() - hiddenAt > 30 * 1000 && !syncing && !groupUi.saving && !groupUi.busy && window.FahrplanGroup) window.FahrplanGroup.reconnect();
     syncSoon(groupDirty() ? 0 : 15 * 1000);
     if (Date.now() - lastTry > REOPEN_MS || ((loadFailed || extraFailed) && !retryTimer)) refresh(false);
+    hubOnReturn();
   });
+  window.addEventListener('focus', hubOnReturn);
+  setInterval(() => { if (document.visibilityState === 'visible') refreshHub(); }, 5 * 60 * 1000);
 
   // ---------------------------------------------------------------- Neue Version?
   // Die App läuft oft lange im Hintergrund (iPhone-Web-App). Beim Zurückholen und
@@ -4696,7 +4943,7 @@
     const ownEntry = history.state && history.state.app;
     // Der gespeicherte Plan gilt. Ist er nicht lesbar, bleibt der Rohwert liegen
     try { store.sel = store.lastP ? await decodeP(store.lastP) : {}; }
-    catch (e) { store.sel = {}; store.meta.badP = store.lastP; }
+    catch (e) { store.sel = {}; store.meta.badP = store.lastP; hubRecheck(); }
     ready = true;
     await pullStore();   // falls ein anderer Tab während des Starts gespeichert hat
     try {
@@ -4721,6 +4968,7 @@
     withDur();
     save();
     render({ scroll: true });
+    refreshHub();
     refresh(false);
     // Neu beigetreten: Name festlegen und eigenen Plan teilen.
     // Sonst mit Gruppenschlüssel automatisch alle Pläne holen.
