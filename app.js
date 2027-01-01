@@ -1183,6 +1183,8 @@
     .concat(data.days.map((d) => pill(current === String(d.index), `data-action="${action}" data-day="${d.index}"`,
       `<span class="sm:hidden">${esc(d.weekday)} ${d.index}</span><span class="hidden sm:inline">${L('Tag', 'Day')} ${d.index} · ${esc(d.short)}</span>`)))
     .join('');
+  // Gibt es den gewählten Tag nach dem Neuladen nicht mehr, gelten wieder alle
+  const validDay = (day) => (data.days.some((d) => String(d.index) === day) ? day : '');
   // Schildchen am Talk: offen, festgelegt oder Alternative
   function stateLabel(st, cls = 'text-[11px]') {
     const [ic, text, color] = {
@@ -1986,6 +1988,7 @@
          <li>deine Auswahl${n ? ` (${n} Talk${n === 1 ? '' : 's'})` : ''} mit Zeiten und Notizen</li>
          ${hasGroup() ? `<li>${rg().length === 1 ? 'die Gruppe' : `alle ${rg().length} Gruppen`}, deinen Namen „${esc(myName())}“ und deine Schlüssel</li>` : ''}
          ${solo() ? '<li>die Verbindung zu deinen anderen Geräten</li>' : ''}
+         ${hubUrl() ? '<li>deinen Favoriten-Link aus dem Hub</li>' : ''}
          <li>Einstellungen und den gespeicherten Fahrplan</li>
        </ul>
        <p class="mt-2"><b>Nicht betroffen:</b> deine anderen Geräte${hasGroup() ? ' und die Gruppen – dein zuletzt geteilter Plan bleibt dort sichtbar' : ''}. ${hasGroup() ? 'Ohne Geräte-Link kannst du hier nicht mehr als dieselbe Person beitreten.' : ''}</p>
@@ -1995,6 +1998,7 @@
          <li>your selection${n ? ` (${n} talk${n === 1 ? '' : 's'})` : ''} with times and notes</li>
          ${hasGroup() ? `<li>${rg().length === 1 ? 'the group' : `all ${rg().length} groups`}, your name “${esc(myName())}” and your keys</li>` : ''}
          ${solo() ? '<li>the connection to your other devices</li>' : ''}
+         ${hubUrl() ? '<li>your favorites link from the Hub</li>' : ''}
          <li>settings and the stored schedule</li>
        </ul>
        <p class="mt-2"><b>Not affected:</b> your other devices${hasGroup() ? ' and the groups – your last shared plan stays visible there' : ''}. ${hasGroup() ? 'Without a device link you cannot rejoin here as the same person.' : ''}</p>
@@ -2116,7 +2120,7 @@
 
     let nPast = 0;
     const folded = pastOpen ? '' : 'hidden print:block';
-    if (mineDay && !data.days.some((d) => String(d.index) === mineDay)) mineDay = '';
+    mineDay = validDay(mineDay);
     const daySections = data.days.filter((d) => !mineDay || String(d.index) === mineDay).map((d) => {
       const items = list.filter((e) => e.day === d.index);
       if (!items.length) return '';
@@ -2761,10 +2765,11 @@
     detailOpen = !!e;
     markStyle.textContent = !e && markGuid ? `#view [data-open="${CSS.escape(markGuid)}"] { background-image: linear-gradient(rgb(14 165 233 / .09), rgb(14 165 233 / .09)); }` : '';
   }
-  let modalGuid = null;
+  let modalGuid = null;   // Talk, der gerade im Fenster steht
   function renderModal() {
     const root = $('#modal-root');
-    const top = root.querySelector('.sheet-max .overflow-y-auto')?.scrollTop || 0;
+    const scroller = () => root.querySelector('.sheet-body');
+    const top = scroller()?.scrollTop || 0;
     const e = route.e && data ? (data.byGuid[route.e] || data.byCode[route.e]) : null;
     renderMark(e);
     if (!e) { modalGuid = null; root.innerHTML = ''; document.body.style.overflow = ''; return; }
@@ -2897,7 +2902,7 @@
       </div>`;
     document.body.style.overflow = 'hidden';
     // Neu gezeichnet, aber derselbe Talk: an der gelesenen Stelle bleiben
-    if (modalGuid === e.guid) { const box = root.querySelector('.sheet-max .overflow-y-auto'); if (box) box.scrollTop = top; }
+    if (modalGuid === e.guid) scroller().scrollTop = top;
     modalGuid = e.guid;
   }
 
@@ -2980,7 +2985,7 @@
     return { sel: out, count: Object.keys(out).length, unknown, settings: obj && obj.settings };
   }
   async function applyImport(result, sourceLabel) {
-    if (!result.count) { toast(L('Keine passenden Talks in der Datei gefunden', 'No matching talks found in the file'), 'error'); return; }
+    if (!result.count) { toast(L(`Keine passenden Talks ${sourceLabel} gefunden`, `No matching talks found ${sourceLabel}`), 'error'); return; }
     const existing = Object.keys(store.sel).length;
     let mode = 'replace';
     if (existing) {
@@ -3014,9 +3019,16 @@
     }
     return { sel, unmatched };
   }
-  async function applyFavorites({ sel, unmatched }, unreadable = 0) {
-    const codes = Object.keys(sel);
-    if (!codes.length) { toast(L('Keine passenden Talks gefunden – dein Plan bleibt unverändert', 'No matching talks found – your plan is unchanged'), 'error'); return; }
+  // iCal-Text als Liste für matchFavorites, dazu die Zahl der Einträge, die sich nicht lesen lassen
+  function readFavorites(text) {
+    const items = parseIcal(text).map((e) => ({ guid: e.guid, title: e.title, start: e.start, ref: e.url }));
+    return { items, unreadable: (text.match(/^BEGIN:VEVENT\r?$/gm) || []).length - items.length };
+  }
+  async function applyFavorites({ items, unreadable = 0 }) {
+    const { sel: found, unmatched } = matchFavorites(items);
+    const codes = Object.keys(found);
+    const nothing = () => toast(L('Keine passenden Talks gefunden – dein Plan bleibt unverändert', 'No matching talks found – your plan is unchanged'), 'error');
+    if (!codes.length) { nothing(); return; }
     const existing = Object.keys(store.sel).length;
     const fresh = codes.filter((c) => !store.sel[c]).length;
     const mode = await askChoice(L('Favoriten importieren', 'Import favorites'), `
@@ -3033,8 +3045,9 @@
       ? [{ id: 'merge', label: L('Zusammenführen', 'Merge'), primary: true }, { id: 'replace', label: L('Ersetzen', 'Replace') }, { id: null, label: L('Abbrechen', 'Cancel') }]
       : [{ id: 'merge', label: L('Importieren', 'Import'), primary: true }, { id: null, label: L('Abbrechen', 'Cancel') }]);
     if (!mode) return;
-    // Der Fahrplan kann sich neu geladen haben, während der Dialog offen war
-    remapSel(sel, null);
+    // Neu zuordnen: Der Fahrplan kann sich geändert haben, während der Dialog offen war
+    const { sel } = matchFavorites(items);
+    if (!Object.keys(sel).length) { nothing(); return; }
     const added = Object.keys(sel).filter((c) => !store.sel[c]).length;
     if (mode === 'merge' && !added) { toast(L('Alle Talks sind schon in deinem Plan', 'All talks are already in your plan')); return; }
     store.sel = mode === 'merge' ? Object.assign({}, sel, store.sel) : sel;
@@ -3050,7 +3063,7 @@
   // löschen oder zurückholen. meta.hubGuids merkt sich die zuletzt gesehenen Favoriten.
   // Übernommen wird nur der Unterschied dazu, so bleiben von Hand geänderte Talks, wie sie sind.
   const HUB_KEY = KEY_PREFIX + 'hub';
-  const hubUrl = () => { try { return localStorage.getItem(HUB_KEY) || ''; } catch (e) { return ''; } };
+  const hubUrl = () => lsGet(HUB_KEY) || '';
   const hubGuids = () => (Array.isArray(store.meta.hubGuids) ? store.meta.hubGuids : []);
   // Plan durch einen anderen Stand ersetzt: Favoriten, die darin fehlen, gelten wieder
   // als neu und kommen beim nächsten Laden zurück.
@@ -3068,15 +3081,14 @@
     if (!res.ok) throw new Error('HTTP ' + res.status);
     const text = (await res.text()).trim();
     if (!/^BEGIN:VCALENDAR/.test(text) || !/END:VCALENDAR$/.test(text)) throw new Error('Unbekanntes Format');
-    const items = parseIcal(text);
-    return { items, unreadable: (text.match(/^BEGIN:VEVENT\r?$/gm) || []).length - items.length };
+    return readFavorites(text);
   }
   function applyHub({ items, unreadable }) {
     const known = hubGuids();
     store.meta.hubAt = Date.now();
     // Plötzlich ganz leer? Eher ein Fehler im Hub. Nichts entfernen.
     if (!items.length && known.length) { save(); return { added: 0, removed: 0, waiting: 0 }; }
-    const { sel, unmatched } = matchFavorites(items.map((e) => ({ guid: e.guid, title: e.title, start: e.start, ref: e.url })));
+    const { sel, unmatched } = matchFavorites(items);
     const now = new Set(Object.keys(sel).map((c) => data.byCode[c].guid));
     const listed = new Set(items.map((e) => e.guid));
     let added = 0, removed = 0;
@@ -3096,12 +3108,12 @@
       store.meta.hubGone = [...new Set([...(store.meta.hubGone || []), e.code])];
       removed++;
     }
-    const changed = JSON.stringify([...now].sort()) !== JSON.stringify([...known].sort());
+    const changed = now.size !== known.length || known.some((g) => !now.has(g));
     store.meta.hubGuids = [...now];
     save();
     if (added || removed || changed) {
-      // Beim Tippen nicht neu zeichnen, sonst verliert das Feld den Fokus
-      if (document.activeElement && document.activeElement.matches('#view input, #modal-root textarea, #modal-root input')) document.addEventListener('focusout', () => setTimeout(render), { once: true });
+      // Beim Ausfüllen erst danach neu zeichnen, sonst verliert das Feld den Fokus
+      if (typing()) document.addEventListener('focusout', () => setTimeout(render), { once: true });
       else render();
     }
     return { added, removed, waiting: unmatched.length };
@@ -3160,12 +3172,10 @@
   }
   // Format am Inhalt erkennen, nicht an der Dateiendung
   async function importText(text, sourceLabel) {
-    text = String(text || '').replace(/^\uFEFF/, '').trim();
+    text = String(text || '').trim();   // entfernt auch ein BOM
     if (/^(https?|webcal):\/\/\S+$/i.test(text)) return connectHub(text);
     if (/^BEGIN:VCALENDAR/i.test(text)) {
-      const items = parseIcal(text);
-      const total = (text.match(/^BEGIN:VEVENT\r?$/gm) || []).length;
-      return applyFavorites(matchFavorites(items.map((e) => ({ guid: e.guid, title: e.title, start: e.start, ref: e.url }))), total - items.length);
+      return applyFavorites(readFavorites(text));
     }
     let obj;
     try { obj = JSON.parse(text); } catch (err) {
@@ -3173,8 +3183,8 @@
       return;
     }
     if (obj && Array.isArray(obj.lectures)) {
-      return applyFavorites(matchFavorites(obj.lectures.filter((x) => x && typeof x === 'object')
-        .map((x) => ({ guid: x.lecture_id, title: x.title, start: Date.parse(x.starts_at), ref: x.slug }))));
+      return applyFavorites({ items: obj.lectures.filter((x) => x && typeof x === 'object')
+        .map((x) => ({ guid: x.lecture_id, title: x.title, start: Date.parse(x.starts_at), ref: x.slug })) });
     }
     return applyImport(parseImport(obj), sourceLabel);
   }
@@ -3338,9 +3348,9 @@
     });
   }
   // Während man tippt, nicht alles neu zeichnen (Fokus bliebe sonst nicht erhalten)
+  const typing = () => !!document.activeElement && document.activeElement.matches('input, textarea, select');
   function rerender() {
-    const busy = document.activeElement && document.activeElement.matches('input, textarea, select');
-    if (busy) { renderSidebar(); return; }
+    if (typing()) { renderSidebar(); return; }
     render();
   }
   async function runGroup(kind, fn, quiet) {
@@ -4174,7 +4184,7 @@
       .sort((a, b) => a.start - b.start);
     // Filter ganz oben. Gelten nur für die Talk-Liste, nicht für „Wer ist wo“
     const hidePast = !!store.settings.gpHidePast;
-    if (gpDay && !data.days.some((d) => String(d.index) === gpDay)) gpDay = '';
+    gpDay = validDay(gpDay);
     const visible = all.filter((e) => !(hidePast && e.end <= t) && (!gpDay || String(e.day) === gpDay));
     const topBar = `
       <div class="no-print mt-3 flex flex-wrap gap-1.5">
@@ -4826,8 +4836,7 @@
   // Jede Minute: Theme (abends dunkel), Jetzt-Linie, Jetzt/Als-Nächstes
   setInterval(() => {
     applyTheme();
-    const busy = document.activeElement && document.activeElement.matches('input, textarea, select');
-    if (!busy && !$('#dialog-root').innerHTML && (route.view === 'live' || route.view === 'kalender' || route.view === 'mein' || route.view === 'gruppe' || (route.view === 'karte' && !mapBusy))) render();
+    if (!typing() && !$('#dialog-root').innerHTML && (route.view === 'live' || route.view === 'kalender' || route.view === 'mein' || route.view === 'gruppe' || (route.view === 'karte' && !mapBusy))) render();
   }, 60 * 1000);
   // Alle 10 Minuten nach Fahrplan-Änderungen schauen
   setInterval(() => {

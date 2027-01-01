@@ -225,7 +225,7 @@ Triggers: `visibilitychange` (at most every 2 min), `online`, 8 s after start, e
 
 ### Release
 
-1. In `index.html`, set `window.APP_VERSION` **and** all six `?v=` (`data/schedule.js`, `data/venue.js`, `data/categories.js`, `data/event-info.js`, `app.js`, `group.js`) to the same new number (currently `84`).
+1. In `index.html`, set `window.APP_VERSION` **and** all six `?v=` (`data/schedule.js`, `data/venue.js`, `data/categories.js`, `data/event-info.js`, `app.js`, `group.js`) to the same new number (currently `85`).
 2. GitHub Pages: push. Own web server: run `./build.sh` and upload the contents of `build/` (only the files the site needs; the script stops if the version numbers do not match).
 
 New file names → no stale browser or CDN cache; `sw.js?v=N` registers again.
@@ -240,6 +240,7 @@ Cloudflare: script tags carry `data-cfasync="false"` (Rocket Loader).
 | Selection | URL (`p=`), `localStorage` |
 | Settings, filters, language | `localStorage` |
 | Groups (keys, names, states) | `localStorage` (`fahrplan40c3:groups`; the old `fahrplan40c3:group` is moved over on first start) |
+| Hub favorites link | `localStorage` (`fahrplan40c3:hub`), on this device only: not in links, group sync or the second copy |
 | Schedule, events without a room | IndexedDB `kongress-kompass` (moved over from `localStorage` on first start of version 78), service worker cache |
 | Second copy of plan and groups | IndexedDB; restored if `localStorage` was cleared |
 
